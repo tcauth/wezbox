@@ -1,0 +1,144 @@
+# Wezbox
+
+A private, persistent PowerShell terminal on your Windows DevBox, opened from
+WezTerm on your Windows laptop. No RDP or SSH server needed.
+
+```text
+Laptop WezTerm -- mutual TLS over Dev Tunnel --> headless WezTerm mux --> PowerShell 7
+```
+
+## Install
+
+Preview release: Windows x64 on both machines. Run the appropriate command
+in PowerShell as your normal user, not an administrator.
+
+**DevBox:**
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/tcauth/wezbox/v0.1.0/install.ps1))) -Role DevBox
+```
+
+**Laptop:**
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/tcauth/wezbox/v0.1.0/install.ps1))) -Role Laptop
+```
+
+Review downloaded scripts before running them if required by your policy.
+
+Windows 10/11 x64 on both machines. Run as your normal user, not an administrator.
+The scripts bootstrap portable PowerShell 7 if necessary, install a pinned
+WezTerm build, and download Microsoft's signed Dev Tunnel CLI if it is missing.
+No Python, OpenSSL, or Git is required by the installers.
+
+The bootstrap downloads the pinned `v0.1.0` source and starts the appropriate
+setup script. Alternatively, download the release's source ZIP and extract it
+on each machine, then run the following commands from the extracted directory.
+
+**1. On the DevBox:**
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\setup-devbox.ps1
+```
+
+Enter a name (for example `Work`) and a pairing password of at least 12 characters.
+The installer prints the path to an encrypted `Work.wezbox` pairing file.
+Securely copy that file to your laptop; share its password separately.
+
+**2. On the laptop:**
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\setup-laptop.ps1
+```
+
+Enter the pairing file path, password and optional local alias. The installer
+opens the remote terminal immediately. In subsequent terminals:
+
+```powershell
+wezbox Work
+wezbox list
+wezbox stop Work
+```
+
+Keep the connector terminal running while using its WezTerm window.
+Stopping the connector disconnects its window, **not the remote mux or shells**.
+Reconnect with `wezbox Work` after a laptop sleep or network change.
+
+Both machines must already be logged into Dev Tunnel with the **same account**.
+Setup never initiates interactive authentication. If needed, explicitly run
+`devtunnel user login` on each machine and rerun setup. If the CLI was downloaded
+privately, the error gives its executable path. Follow your organization's
+authentication policy; device-code login is not required.
+
+### Noninteractive options
+
+Use PowerShell 7.4+ when supplying a SecureString password programmatically:
+
+```powershell
+.\setup-devbox.ps1 -Name Work -Port 9879
+.\setup-laptop.ps1 -Name Work -PairingFile "$HOME\Downloads\Work.wezbox" -NoConnect
+```
+
+`-InstallRoot` defaults to `%LOCALAPPDATA%\Wezbox`.
+The laptop alias may differ from the DevBox name. Each connection has its own
+certificates, profile and logs. Local port collisions are handled using the
+actual forwarding address printed by `devtunnel connect`.
+
+## What setup changes
+
+- DevBox: installs headless WezTerm only, binds mux to `127.0.0.1`, creates a
+  new owner-only tunnel exposing one mux port, and registers limited-privilege
+  interactive-user login tasks for mux, tunnel and a two-minute health check.
+- Laptop: installs an isolated, matching portable WezTerm GUI and adds the
+  `wezbox` command to the current user's PATH. Existing WezTerm config, domains
+  and installation are not overwritten. Wezbox uses its own window/config.
+- Both: writes only to the chosen install root, apart from the DevBox's scheduled
+  tasks and the user's PATH. Downloads are checksum-verified (PowerShell/WezTerm)
+  or Authenticode-verified (new Dev Tunnel CLI downloads).
+
+Rerunning setup preserves existing certificates and live host tasks. A conflicting
+name or port fails instead of replacing another connection. The host health check
+restarts only a disconnected tunnel after two failed checks. It starts a stopped
+mux but never restarts a live mux.
+
+## Security and limitations
+
+The connection requires both Dev Tunnel account authorization and a client
+certificate signed by the connection's private CA. Hostname checks stay enabled.
+The pairing file uses AES-256-GCM with PBKDF2-SHA256 (210,000 iterations, random
+salt/nonce); it includes only the client private key/certificate, public CA and
+connection metadata, **never the CA/server private keys or account tokens**.
+Treat it as a credential and delete unneeded copies after pairing.
+
+Private directories grant access only to the current user, SYSTEM and local
+Administrators. Client certificates expire after two years; certificate rotation
+and automatic client reconnection are not implemented in this first version.
+Use a new profile to replace a connection, and explicitly delete the old tunnel
+to revoke it. Do not publish profiles, pairing files or private keys.
+
+DevBox tasks start **after the user logs into Windows**, not before first login
+after reboot. No automatic Windows login, firewall opening or elevated service is
+configured. Sessions survive transport loss only while their mux/processes remain
+alive. Dev Tunnels is a preview service, not a production availability guarantee.
+GUI and mux use the same pinned WezTerm release to avoid codec mismatches.
+
+## Remove
+
+First stop laptop connectors with `wezbox stop NAME`. On the DevBox, inspect
+`profiles\NAME\profile.json` under the install root for its exact `taskPrefix`
+and `tunnelId`. Stop and unregister only its `-Health`, `-Tunnel`, and `-Mux`
+tasks, then explicitly delete that tunnel with `devtunnel delete TUNNEL_ID`.
+Stopping mux terminates its shells. Remove only that profile's directory and
+encrypted export. Remove the user PATH entry only when uninstalling all profiles.
+
+## Development
+
+```powershell
+pwsh -NoProfile -File .\tests\Run-Tests.ps1
+```
+
+Tests use temporary private directories and isolated processes; they do not
+change your real tunnels, PATH or scheduled tasks. Tunnel provisioning is mocked;
+the optional `-WeztermDirectory` parameter also checks a real isolated mux and TLS
+connection. Cross-machine relay connectivity and the interactive GUI need a
+manual smoke test on your actual DevBox and laptop.

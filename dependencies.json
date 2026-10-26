@@ -1,0 +1,17 @@
+{
+  "wezterm": {
+    "version": "20240203-110809-5046fc22",
+    "sha256": "57e5d03b585303d81e8b8e96d1230362852eb39aca92b3b29c7a42cfb82f9ac4",
+    "files": {
+      "wezterm.exe": "6c481f2197fc6a51696a786e9403c116421e7364dcb134b91f787a4020d692bb",
+      "wezterm-gui.exe": "9491ca934f32d008329ae084e88305975b16a89f830af7df5750a6186b59f4ce",
+      "wezterm-mux-server.exe": "9b768a05eba4ff05e79ba5c9426bbd7ff9c028f89047be6f1e0088ce5a279143",
+      "OpenConsole.exe": "6b0e73145462116b2ed3d422ac71e25c8554b1a52295d8cf55cf6025775276ee",
+      "conpty.dll": "2f09eaa55c60e11241ca21fff19336529470d9b76a77bcb45de78cfabdb50308"
+    }
+  },
+  "powershell": {
+    "version": "7.6.9",
+    "sha256": "ce7484804c0f0ad4dda10c958e71acdaf7eebfb22505c1b480f89e0e9f1da94d"
+  }
+}
