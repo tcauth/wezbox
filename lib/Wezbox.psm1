@@ -19,7 +19,7 @@ function Write-WezboxText {
 
 function Read-WezboxSharedText {
     param([string]$Path)
-    $stream = [IO.FileStream]::new($Path, 'Open', 'Read', 'ReadWrite')
+    $stream = [IO.FileStream]::new($Path, 'Open', 'Read', [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
     $reader = [IO.StreamReader]::new($stream)
     try { return $reader.ReadToEnd() }
     finally { $reader.Dispose() }
@@ -29,7 +29,19 @@ function Save-WezboxJson {
     param([string]$Path, $Value)
     $temporary = "$Path.new"
     Write-WezboxText $temporary ($Value | ConvertTo-Json -Depth 10)
-    [IO.File]::Move($temporary, $Path, $true)
+    for ($attempt = 0; ; $attempt++) {
+        try { [IO.File]::Move($temporary, $Path, $true); break }
+        catch [IO.IOException], [UnauthorizedAccessException] {
+            if ($attempt -ge 9) { throw }
+            Start-Sleep -Milliseconds 20
+        }
+    }
+}
+
+function Read-WezboxClientState {
+    param([string]$Path)
+    try { return Read-WezboxSharedText $Path | ConvertFrom-Json }
+    catch { return $null }
 }
 
 function Protect-WezboxDirectory {
@@ -318,12 +330,13 @@ return {
 }
 
 function Write-WezboxClientConfig {
-    param([string]$Path, [string]$Certificates, [string]$Name, [int]$Port)
+    param([string]$Path, [string]$Certificates, [string]$Name, [int]$Port,
+        [string]$PowerShell, [string]$ProfilePath)
     Assert-WezboxName $Name
     $cert = ConvertTo-WezboxLuaString $Certificates
     Write-WezboxText $Path @"
 local cert = $cert
-return {
+local config = {
   tls_clients = {{
     name = '$Name',
     remote_address = '127.0.0.1:$Port',
@@ -334,6 +347,26 @@ return {
   }},
 }
 "@
+    if ($ProfilePath) {
+        if (-not $PowerShell) { throw 'Persistent client requires a PowerShell executable.' }
+        $directory = Split-Path $ProfilePath -Parent
+        $options = @"
+local wezterm = require 'wezterm'
+dofile($(ConvertTo-WezboxLuaString "$PSScriptRoot\RetainedClient.lua"))(config, wezterm, {
+  name = '$Name',
+  presence = $(ConvertTo-WezboxLuaString "$directory\presence.json"),
+  request = $(ConvertTo-WezboxLuaString "$directory\reconnect.json"),
+  result = $(ConvertTo-WezboxLuaString "$directory\reconnect-result.json"),
+  status_command = {
+    $(ConvertTo-WezboxLuaString $PowerShell), '-NoLogo', '-NoProfile', '-File',
+    $(ConvertTo-WezboxLuaString "$PSScriptRoot\Invoke-Wezbox.ps1"),
+    '-Mode', 'ConnectionStatus', '-ProfilePath', $(ConvertTo-WezboxLuaString $ProfilePath),
+  },
+})
+"@
+        [IO.File]::AppendAllText($Path, "`n$options`n", [Text.UTF8Encoding]::new($false))
+    }
+    [IO.File]::AppendAllText($Path, "`nreturn config`n", [Text.UTF8Encoding]::new($false))
 }
 
 function Test-WezboxPort {
@@ -349,9 +382,40 @@ function Test-WezboxPort {
 
 function Get-WezboxForwardedPort {
     param([string]$Text, [int]$HostPort)
-    $match = [regex]::Match($Text, "Forwarding from 127\.0\.0\.1:(\d+) to host port $HostPort(?:\.|\s|$)")
-    if ($match.Success) { return [int]$match.Groups[1].Value }
+    if ($Text.LastIndexOf('Connection to client tunnel relay lost') -gt
+        $Text.LastIndexOf('Connection to client tunnel relay restored')) { return 0 }
+    $matches = [regex]::Matches($Text, "Forwarding from 127\.0\.0\.1:(\d+) to host port $HostPort(?:\.|\s|$)")
+    if ($matches.Count) {
+        $port = [int]$matches[$matches.Count - 1].Groups[1].Value
+        if ($port -ge 1 -and $port -le 65535) { return $port }
+    }
     return 0
+}
+
+function Start-WezboxClientTunnel {
+    param($Profile, [string]$Directory)
+    Assert-WezboxTunnelLogin $Profile.devtunnel
+    $stdout = "$Directory\connect.stdout.log"
+    $stderr = "$Directory\connect.stderr.log"
+    $client = Start-Process $Profile.devtunnel -ArgumentList @('connect', $Profile.tunnelId) `
+        -NoNewWindow -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+    try {
+        if ('WezboxProcessJob' -as [type]) { [WezboxProcessJob]::Include($client) }
+        for ($attempt = 0; $attempt -lt 120; $attempt++) {
+            if ($client.HasExited) {
+                throw "Dev Tunnel exited ($($client.ExitCode)): $(Read-WezboxSharedText $stderr)"
+            }
+            $port = Get-WezboxForwardedPort (Read-WezboxSharedText $stdout) $Profile.port
+            if ($port -and (Test-WezboxPort $port)) { return @{ process = $client; port = $port } }
+            Start-Sleep -Milliseconds 500
+        }
+        throw "Tunnel was not ready after 60 seconds. See $stdout and $stderr"
+    }
+    catch {
+        if (-not $client.HasExited) { Stop-Process -Id $client.Id -ErrorAction SilentlyContinue }
+        $client.Dispose()
+        throw
+    }
 }
 
 function Install-WezboxRuntime {
@@ -359,7 +423,8 @@ function Install-WezboxRuntime {
     foreach ($directory in @('lib', 'bin', 'profiles', 'exports')) {
         [IO.Directory]::CreateDirectory((Join-Path $InstallRoot $directory)) | Out-Null
     }
-    foreach ($file in @('Wezbox.psm1', 'Bootstrap.ps1', 'Invoke-Wezbox.ps1', 'ProcessJob.cs')) {
+    foreach ($file in @('Wezbox.psm1', 'Bootstrap.ps1', 'Invoke-Wezbox.ps1', 'ProcessJob.cs',
+            'Connection.cs', 'RetainedClient.lua')) {
         if ([IO.Path]::GetFullPath("$SourceRoot\lib\$file") -ne [IO.Path]::GetFullPath("$InstallRoot\lib\$file")) {
             Copy-Item "$SourceRoot\lib\$file" "$InstallRoot\lib\$file" -Force
         }

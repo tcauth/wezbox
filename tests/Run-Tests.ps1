@@ -59,12 +59,15 @@ try {
     Assert (Test-Path "$scratch\managed\wezbox-install.json") 'Installation root initialization is repeatable'
     $windowsPowerShell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
     $bootstrapRejectedName = $false
+    $expectedBootstrapError = if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -eq 'X64') {
+        'Use a name starting'
+    } else { 'Windows x64 only' }
     try {
         Invoke-WezboxNative $windowsPowerShell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
             "$source\setup-devbox.ps1", '-Name', 'invalid name', '-InstallRoot', "$scratch\bootstrap install") | Out-Null
     }
-    catch { $bootstrapRejectedName = $_.Exception.Message.Contains('Use a name starting') }
-    Assert $bootstrapRejectedName 'Windows PowerShell bootstrap reaches the PowerShell 7 name validation'
+    catch { $bootstrapRejectedName = $_.Exception.Message.Contains($expectedBootstrapError) }
+    Assert $bootstrapRejectedName 'Windows PowerShell bootstrap respects architecture and name validation'
     $username = [Security.Principal.WindowsIdentity]::GetCurrent().Name.Split('\')[-1]
     $certs = "$scratch\certs"
     New-WezboxCertificates $certs $username
@@ -139,6 +142,7 @@ Start-Sleep 90
     $process.Dispose()
     $process = $null
     . "$PSScriptRoot\Provisioning.Tests.ps1"
+    . "$PSScriptRoot\Connection.Tests.ps1"
 
     if ($WeztermDirectory) {
         $keys = Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', "$scratch\client.lua", 'show-keys')
@@ -182,5 +186,11 @@ finally {
         if (-not $process.HasExited) { Stop-Process -Id $process.Id -ErrorAction SilentlyContinue }
         $process.Dispose()
     }
-    if (Test-Path $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
+    for ($attempt = 0; (Test-Path $scratch); $attempt++) {
+        try { Remove-Item -LiteralPath $scratch -Recurse -Force; break }
+        catch {
+            if ($attempt -ge 99) { throw }
+            Start-Sleep -Milliseconds 100
+        }
+    }
 }

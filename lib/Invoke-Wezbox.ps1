@@ -2,7 +2,7 @@
 param(
     [Parameter(Position = 0)][string]$Name,
     [Parameter(Position = 1)][string]$Connection,
-    [ValidateSet('Connect', 'Mux', 'Health')][string]$Mode = 'Connect',
+    [ValidateSet('Connect', 'Mux', 'Health', 'ConnectionStatus')][string]$Mode = 'Connect',
     [string]$ProfilePath
 )
 
@@ -10,6 +10,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 Import-Module "$PSScriptRoot\Wezbox.psm1" -Force -DisableNameChecking
 $root = Split-Path $PSScriptRoot -Parent
+$stop = $false
 if ($Mode -eq 'Connect') {
     if ($Name -eq 'list') {
         Get-ChildItem "$root\profiles" -Filter profile.json -Recurse |
@@ -24,13 +25,44 @@ if ($Mode -eq 'Connect') {
 }
 $profile = Get-Content -LiteralPath $ProfilePath -Raw | ConvertFrom-Json
 $directory = Split-Path $ProfilePath -Parent
+if ($Mode -eq 'ConnectionStatus') {
+    if ($profile.role -ne 'laptop') { throw 'This is not a laptop profile.' }
+    Add-Type -Path "$PSScriptRoot\Connection.cs"
+    $socketName = [IO.Path]::GetFileName($env:WEZTERM_UNIX_SOCKET)
+    if ($socketName -notmatch '^gui-sock-(\d+)$') { throw 'Missing WezTerm GUI socket identity.' }
+    $guiId = [int]$Matches[1]
+    Write-Host "$($profile.name) connection status"
+    Write-Host 'This local tab keeps the window open while disconnected. Activate the window to reconnect.'
+    while ($true) {
+        try {
+            Save-WezboxJson "$directory\presence.json" @{
+                focused = [WezboxConnection]::IsForeground($guiId)
+                observed = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+                socket = $env:WEZTERM_UNIX_SOCKET
+                pid = $PID
+                started = (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks
+            }
+        }
+        catch [IO.IOException], [UnauthorizedAccessException] {
+            Write-Warning "Could not publish window presence; retrying: $($_.Exception.Message)"
+        }
+        Start-Sleep -Milliseconds 500
+    }
+}
 if ($Mode -eq 'Mux') {
     if ($profile.role -ne 'host') { throw 'This is not a host profile.' }
     Add-Type -Path "$PSScriptRoot\ProcessJob.cs"
     [WezboxProcessJob]::Attach()
     $env:USER = $profile.username
-    & "$($profile.weztermDirectory)\wezterm-mux-server.exe" --config-file $profile.config >> "$directory\mux.log" 2>&1
-    exit $LASTEXITCODE
+    $mux = Start-Process "$($profile.weztermDirectory)\wezterm-mux-server.exe" `
+        -ArgumentList @('--config-file', "`"$($profile.config)`"") -NoNewWindow -PassThru `
+        -RedirectStandardOutput "$directory\mux.stdout.log" -RedirectStandardError "$directory\mux.log"
+    try {
+        [WezboxProcessJob]::Include($mux)
+        $mux.WaitForExit()
+        exit $mux.ExitCode
+    }
+    finally { $mux.Dispose() }
 }
 if ($Mode -eq 'Health') {
     if ($profile.role -ne 'host') { throw 'This is not a host profile.' }
@@ -76,34 +108,91 @@ Assert-WezboxTunnelLogin $profile.devtunnel
 $mutex = [Threading.Mutex]::new($false, "Local\$(Get-WezboxTaskPrefix $root $Name)-Connect")
 $locked = $false
 $client = $null
+$gui = $null
+$forwarder = $null
 try {
     try { $locked = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
     if (-not $locked) { throw "Connection '$Name' is already running. Use 'wezbox stop $Name' before reconnecting." }
     Add-Type -Path "$PSScriptRoot\ProcessJob.cs"
+    Add-Type -Path "$PSScriptRoot\Connection.cs"
     [WezboxProcessJob]::Attach()
     Save-WezboxJson $pidFile @{ pid = $PID; started = (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks }
-    $stdout = "$directory\connect.stdout.log"
-    $stderr = "$directory\connect.stderr.log"
-    $client = Start-Process $profile.devtunnel -ArgumentList @('connect', $profile.tunnelId) `
-        -NoNewWindow -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
-    $port = 0
-    for ($attempt = 0; $attempt -lt 120; $attempt++) {
-        if ($client.HasExited) {
-            throw "Dev Tunnel exited ($($client.ExitCode)): $(Read-WezboxSharedText $stderr)"
-        }
-        if (Test-Path $stdout) {
-            $port = Get-WezboxForwardedPort (Read-WezboxSharedText $stdout) $profile.port
-            if ($port -and (Test-WezboxPort $port)) { break }
-        }
-        Start-Sleep -Milliseconds 500
-    }
-    if (-not $port -or -not (Test-WezboxPort $port)) { throw "Tunnel was not ready after 60 seconds. See $stdout and $stderr" }
-    Write-WezboxClientConfig $profile.config "$directory\certs" $Name $port
+    $tunnel = Start-WezboxClientTunnel $profile $directory
+    $client = $tunnel.process
+    $forwarder = [WezboxConnection]::new($tunnel.port)
+    $presenceFile = "$directory\presence.json"
+    $requestFile = "$directory\reconnect.json"
+    $resultFile = "$directory\reconnect-result.json"
+    Save-WezboxJson $presenceFile @{ focused = $false; observed = 0 }
+    Save-WezboxJson $requestFile @{ request = 0; restart = $false }
+    Save-WezboxJson $resultFile @{ request = 0; ok = $true; restarted = $false }
+    Write-WezboxClientConfig $profile.config "$directory\certs" $Name $forwarder.Port `
+        -PowerShell $profile.pwsh -ProfilePath $ProfilePath
     Write-Host "Opening $Name. Keep this helper running; Ctrl+C disconnects without stopping the remote shell."
-    & "$($profile.weztermDirectory)\wezterm-gui.exe" --config-file $profile.config connect --class "wezbox-$Name" $Name
-    if ($LASTEXITCODE -ne 0) { throw "WezTerm exited with code $LASTEXITCODE." }
+    $info = [Diagnostics.ProcessStartInfo]::new("$($profile.weztermDirectory)\wezterm-gui.exe")
+    $info.UseShellExecute = $false
+    foreach ($argument in @('--config-file', $profile.config, 'start', '--always-new-process',
+            '--no-auto-connect', '--class', "wezbox-$Name")) { $info.ArgumentList.Add($argument) }
+    $gui = [Diagnostics.Process]::Start($info)
+    [WezboxProcessJob]::Include($gui)
+    $lastRequest = 0
+    $statusId = 0
+    while (-not $gui.HasExited) {
+        $presence = Read-WezboxClientState $presenceFile
+        if ($presence -and $presence.PSObject.Properties['pid'] -and $presence.pid -ne $statusId) {
+            $status = Get-Process -Id $presence.pid -ErrorAction SilentlyContinue
+            if ($status -and $status.StartTime.ToUniversalTime().Ticks -eq $presence.started) {
+                [WezboxProcessJob]::Include($status)
+                $statusId = $status.Id
+            }
+            if ($status) { $status.Dispose() }
+        }
+        if ($client -and $client.HasExited) { $forwarder.SetTarget(0, $true) }
+        $request = Read-WezboxClientState $requestFile
+        if ($request) {
+            if ($request.request -gt $lastRequest) {
+                $lastRequest = $request.request
+                $presence = Read-WezboxClientState $presenceFile
+                if (-not $presence -or -not $presence.focused -or
+                    [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $presence.observed -gt 3000) {
+                    Save-WezboxJson $resultFile @{ request = $lastRequest; inactive = $true; ok = $false }
+                }
+                else {
+                    try {
+                        $port = if ($client -and -not $client.HasExited) {
+                            Get-WezboxForwardedPort (Read-WezboxSharedText "$directory\connect.stdout.log") $profile.port
+                        } else { 0 }
+                        $restarted = $request.restart -or -not $port -or -not (Test-WezboxPort $port)
+                        if ($restarted) {
+                            if ($client) {
+                                if (-not $client.HasExited) { Stop-Process -Id $client.Id }
+                                $client.Dispose()
+                                $client = $null
+                            }
+                            $forwarder.SetTarget(0, $true)
+                            $tunnel = Start-WezboxClientTunnel $profile $directory
+                            $client = $tunnel.process
+                            $port = $tunnel.port
+                        }
+                        $forwarder.SetTarget($port, $restarted)
+                        Save-WezboxJson $resultFile @{ request = $lastRequest; ok = $true; restarted = $restarted }
+                    }
+                    catch {
+                        Save-WezboxJson $resultFile @{ request = $lastRequest; ok = $false; error = $_.Exception.Message }
+                        Write-Warning "Reconnect failed; the window stays open: $($_.Exception.Message)"
+                    }
+                }
+            }
+        }
+        Start-Sleep -Milliseconds 200
+    }
 }
 finally {
+    if ($forwarder) { $forwarder.Dispose() }
+    if ($gui) {
+        if (-not $gui.HasExited) { Stop-Process -Id $gui.Id -ErrorAction SilentlyContinue }
+        $gui.Dispose()
+    }
     if ($client) {
         if (-not $client.HasExited) { Stop-Process -Id $client.Id -ErrorAction SilentlyContinue }
         $client.Dispose()

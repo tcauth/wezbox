@@ -12,6 +12,10 @@ Laptop WezTerm -- mutual TLS over Dev Tunnel --> headless WezTerm mux --> PowerS
 Preview release: Windows x64 on both machines. Run the appropriate command
 in PowerShell as your normal user, not an administrator.
 
+The retained-window/reconnection update is currently on `main`. To install it,
+use a source checkout of `main` and run `setup-laptop.ps1`; the pinned `v0.1.0`
+bootstrap commands below still install the original preview.
+
 **DevBox:**
 
 ```powershell
@@ -62,7 +66,12 @@ wezbox stop Work
 
 Keep the connector terminal running while using its WezTerm window.
 Stopping the connector disconnects its window, **not the remote mux or shells**.
-Reconnect with `wezbox Work` after a laptop sleep or network change.
+Sleep, tunnel expiry and transport loss no longer close the WezTerm window:
+a local **Connection** status tab keeps it open. Activate the window to recover
+the tunnel and reattach to the existing remote shells in that same window.
+Failed recovery retries with backoff while the window is focused; inactive
+windows do not restart their tunnels. Closing the connector is still an explicit
+disconnect; reopen it with `wezbox Work`.
 
 Both machines must already be logged into Dev Tunnel with the **same account**.
 Setup never initiates interactive authentication. If needed, explicitly run
@@ -81,8 +90,10 @@ Use PowerShell 7.4+ when supplying a SecureString password programmatically:
 
 `-InstallRoot` defaults to `%LOCALAPPDATA%\Wezbox`.
 The laptop alias may differ from the DevBox name. Each connection has its own
-certificates, profile and logs. Local port collisions are handled using the
-actual forwarding address printed by `devtunnel connect`.
+certificates, profile and logs. A loopback-only, byte-transparent forwarder keeps
+the GUI's address stable when a restarted tunnel chooses a different local port.
+TLS remains end-to-end; certificate and hostname verification are unchanged,
+and established forwarding connections have no idle timeout.
 
 ## What setup changes
 
@@ -112,7 +123,9 @@ Treat it as a credential and delete unneeded copies after pairing.
 
 Private directories grant access only to the current user, SYSTEM and local
 Administrators. Client certificates expire after two years; certificate rotation
-and automatic client reconnection are not implemented in this first version.
+is not implemented in this first version. Reconnection never opens a login
+browser or bypasses authentication; expired authentication remains visible in
+the connector's recovery warning while the window stays open.
 Use a new profile to replace a connection, and explicitly delete the old tunnel
 to revoke it. Do not publish profiles, pairing files or private keys.
 
@@ -142,3 +155,8 @@ change your real tunnels, PATH or scheduled tasks. Tunnel provisioning is mocked
 the optional `-WeztermDirectory` parameter also checks a real isolated mux and TLS
 connection. Cross-machine relay connectivity and the interactive GUI need a
 manual smoke test on your actual DevBox and laptop.
+
+The optional `tests\Reconnect.Tests.ps1` exercises a real isolated GUI and TLS
+mux, retains its window beyond the 60-second client timeout, then checks recovery
+after a foreground-state transition. It controls the foreground adapter because
+Windows can deny synthetic activation; it never uses your real tunnels.

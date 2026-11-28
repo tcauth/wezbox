@@ -40,6 +40,8 @@ public static class WezboxProcessJob
     private static extern bool SetInformationJobObject(IntPtr job, int type, ref ExtendedLimits limits, uint size);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool member);
     [DllImport("kernel32.dll")]
     private static extern bool CloseHandle(IntPtr value);
 
@@ -58,5 +60,15 @@ public static class WezboxProcessJob
             throw new Win32Exception(error);
         }
         handle = job;
+    }
+
+    public static void Include(Process process)
+    {
+        if (handle == IntPtr.Zero) throw new InvalidOperationException("Attach the wrapper first.");
+        bool member;
+        if (!IsProcessInJob(process.Handle, handle, out member))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        if (!member && !AssignProcessToJobObject(handle, process.Handle))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
     }
 }

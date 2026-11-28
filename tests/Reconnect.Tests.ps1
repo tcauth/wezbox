@@ -1,0 +1,180 @@
+[CmdletBinding()]
+param([Parameter(Mandatory)][string]$WeztermDirectory)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$source = Split-Path $PSScriptRoot -Parent
+Import-Module "$source\lib\Wezbox.psm1" -Force -DisableNameChecking
+$scratch = Join-Path ([IO.Path]::GetTempPath()) ("wezbox-reconnect-" + [guid]::NewGuid())
+$shell = (Get-Process -Id $PID).Path
+$server = $null
+$connector = $null
+$gui = $null
+$tunnel = $null
+$originalSocket = $env:WEZTERM_UNIX_SOCKET
+$originalUser = $env:USER
+$originalTarget = $env:WEZBOX_TEST_TARGET
+
+function Assert {
+    param([bool]$Condition, [string]$Message)
+    if (-not $Condition) { throw "FAIL: $Message" }
+}
+
+function Wait-Condition {
+    param([scriptblock]$Condition, [int]$Seconds = 30)
+    $deadline = [DateTimeOffset]::UtcNow.AddSeconds($Seconds)
+    do {
+        try {
+            $value = & $Condition
+            if ($value) { return $value }
+        } catch { }
+        Start-Sleep -Milliseconds 250
+    } while ([DateTimeOffset]::UtcNow -lt $deadline)
+    throw 'Test condition did not become true.'
+}
+
+function Start-IsolatedProcess {
+    param([string]$Executable, [string[]]$Arguments)
+    $info = [Diagnostics.ProcessStartInfo]::new($Executable)
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }
+    return [Diagnostics.Process]::Start($info)
+}
+
+try {
+    Protect-WezboxDirectory $scratch
+    $username = [Security.Principal.WindowsIdentity]::GetCurrent().Name.Split('\')[-1]
+    New-WezboxCertificates "$scratch\certs" $username
+    $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+    $listener.Start()
+    $serverPort = $listener.LocalEndpoint.Port
+    $listener.Stop()
+    Write-WezboxServerConfig "$scratch\server.lua" "$scratch\certs" $serverPort $shell
+    $env:USER = $username
+    $env:WEZBOX_TEST_TARGET = "$serverPort"
+    $server = Start-IsolatedProcess "$WeztermDirectory\wezterm-mux-server.exe" @(
+        '--config-file', "$scratch\server.lua")
+    Wait-Condition { Test-WezboxPort $serverPort } | Out-Null
+    $root = "$scratch\laptop"
+    $directory = "$root\profiles\Work"
+    Protect-WezboxDirectory "$root\lib"
+    Protect-WezboxDirectory "$directory\certs"
+    Copy-Item "$source\lib\*" "$root\lib"
+    foreach ($file in @('ca.pem', 'client.pem', 'client-key.pem')) {
+        Copy-Item "$scratch\certs\$file" "$directory\certs\$file"
+    }
+    $focus = "$scratch\focused.txt"
+    Write-WezboxText $focus '0'
+    # Instrument only this temporary runtime's OS foreground adapter.
+    $runtime = "$root\lib\Invoke-Wezbox.ps1"
+    $text = [IO.File]::ReadAllText($runtime)
+    $adapter = '[WezboxConnection]::IsForeground($guiId)'
+    Assert ($text.Contains($adapter)) 'Test can locate the foreground adapter'
+    Write-WezboxText $runtime ($text.Replace($adapter, "([IO.File]::ReadAllText('$focus') -eq '1')"))
+    $fixture = "$scratch\fake-tunnel.exe"
+    Invoke-WezboxNative "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe" @(
+        '/nologo', '/target:exe', "/out:$fixture", "$PSScriptRoot\ConnectionFixture.cs") | Out-Null
+    $profilePath = "$directory\profile.json"
+    Save-WezboxJson $profilePath @{
+        name = 'Work'; role = 'laptop'; port = 9879; tunnelId = 'test'
+        devtunnel = $fixture; pwsh = $shell; weztermDirectory = $WeztermDirectory
+        config = "$directory\wezterm.lua"
+    }
+    $connector = Start-IsolatedProcess $shell @('-NoProfile', '-File', $runtime, 'Work')
+    $presence = Wait-Condition {
+        $value = Read-WezboxClientState "$directory\presence.json"
+        if ($value -and $value.PSObject.Properties['socket']) { return $value }
+    }
+    $guiId = [int]([IO.Path]::GetFileName($presence.socket).Replace('gui-sock-', ''))
+    $gui = Get-Process -Id $guiId
+    $env:WEZTERM_UNIX_SOCKET = $presence.socket
+    function Get-Panes {
+        return @(Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @(
+            '--config-file', "$directory\wezterm.lua", 'cli', '--no-auto-start', 'list', '--format', 'json') |
+            ConvertFrom-Json)
+    }
+    $before = @(Wait-Condition {
+        $rows = @(Get-Panes)
+        if ($rows.Count -eq 2) { return $rows }
+    })
+    $gui.Refresh()
+    $window = $gui.MainWindowHandle
+    Assert ($window -ne [IntPtr]::Zero) 'Real retained GUI has a native window'
+    $remote = @($before | Where-Object { $_.tab_title -ne 'Connection' })[0]
+    $marker = 'wezbox-retained-' + [guid]::NewGuid().ToString('N')
+    Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', "$directory\wezterm.lua",
+        'cli', '--no-auto-start', 'send-text', '--pane-id', "$($remote.pane_id)",
+        "--no-paste", "Write-Output '$marker'`r") | Out-Null
+    Wait-Condition {
+        (Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', "$directory\wezterm.lua",
+            'cli', '--no-auto-start', 'get-text', '--pane-id', "$($remote.pane_id)")).Contains($marker)
+    } | Out-Null
+    $tunnelPort = Get-WezboxForwardedPort (Read-WezboxSharedText "$directory\connect.stdout.log") 9879
+    $owner = @(Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $tunnelPort -State Listen)[0].OwningProcess
+    $tunnel = Get-Process -Id $owner
+    Stop-Process -Id $tunnel.Id
+    $tunnel.WaitForExit()
+    Start-Sleep -Seconds 65
+    $gui.Refresh()
+    Assert (-not $gui.HasExited -and $gui.MainWindowHandle -eq $window) 'Same window survives beyond the mux client timeout'
+    Assert (@(Get-Panes | Where-Object { $_.tab_title -eq 'Connection' }).Count -eq 1) 'Inactive window retains its local status tab'
+    Assert ((Get-WezboxForwardedPort (Read-WezboxSharedText "$directory\connect.stdout.log") 9879) -eq $tunnelPort) 'Inactive window does not restart its tunnel'
+    Assert (-not $connector.HasExited) 'Connector survives tunnel process termination'
+    Write-WezboxText $focus '1'
+    $after = @(Wait-Condition {
+        $rows = @(Get-Panes)
+        if ($rows.Count -eq 2) { return $rows }
+    })
+    $gui.Refresh()
+    Assert ($gui.MainWindowHandle -eq $window) 'Foreground transition reconnects into the same native window'
+    Assert ($after[0].window_id -eq $before[0].window_id) 'Recovery preserves the local mux window'
+    # Local pane IDs change during attachment; verify the settled transcript.
+    $content = Wait-Condition {
+        $remote = @((Get-Panes) | Where-Object { $_.tab_title -ne 'Connection' })[0]
+        $value = Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', "$directory\wezterm.lua",
+            'cli', '--no-auto-start', 'get-text', '--pane-id', "$($remote.pane_id)")
+        if ($value.Contains($marker)) { return $value }
+    }
+    Assert ($content.Contains($marker)) 'Existing remote shell transcript survives tunnel recovery'
+    $newPort = Get-WezboxForwardedPort (Read-WezboxSharedText "$directory\connect.stdout.log") 9879
+    Assert ($newPort -ne $tunnelPort) 'Recovery follows a changed tunnel forwarding port'
+    $tunnel.Dispose()
+    $owner = @(Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $newPort -State Listen)[0].OwningProcess
+    $tunnel = Get-Process -Id $owner
+    Stop-Process -Id $connector.Id
+    $connector.WaitForExit()
+    Assert ($gui.WaitForExit(10000)) 'Explicit connector stop ends its owned GUI'
+    Write-Host 'PASS: retained native GUI, >60-second outage, foreground recovery and remote shell preservation'
+}
+catch {
+    Write-Host "Reconnect test failure: $($_.Exception.Message)"
+    foreach ($name in @('presence.json', 'reconnect.json', 'reconnect-result.json', 'connect.stderr.log')) {
+        $path = "$directory\$name"
+        if (Test-Path $path) { Write-Host "$name : $(Read-WezboxSharedText $path)" }
+    }
+    if ($gui -and -not $gui.HasExited) {
+        Write-Host (Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', "$directory\wezterm.lua",
+            'cli', '--no-auto-start', 'get-text', '--pane-id', '0'))
+    }
+    throw
+}
+finally {
+    $env:WEZTERM_UNIX_SOCKET = $originalSocket
+    $env:USER = $originalUser
+    $env:WEZBOX_TEST_TARGET = $originalTarget
+    foreach ($process in @($connector, $gui, $tunnel, $server)) {
+        if ($process) {
+            if (-not $process.HasExited) { Stop-Process -Id $process.Id -ErrorAction SilentlyContinue }
+            $process.WaitForExit(10000) | Out-Null
+            $process.Dispose()
+        }
+    }
+    for ($attempt = 0; (Test-Path $scratch); $attempt++) {
+        try { Remove-Item -LiteralPath $scratch -Recurse -Force; break }
+        catch {
+            if ($attempt -ge 99) { throw }
+            Start-Sleep -Milliseconds 100
+        }
+    }
+}
