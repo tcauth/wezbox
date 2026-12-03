@@ -57,6 +57,85 @@ try {
     Assert ((Read-WezboxClientState "$scratch\state.json").request -eq 1) 'IPC replacement recovers from a reader denying rename access'
 }
 finally { $readLock.Dispose() }
+
+$clientRoot = "$scratch\ipc-client"
+$clientDirectory = "$clientRoot\profiles\Work"
+$clientProcess = $null
+$clientEcho = [WezboxTestEcho]::new()
+$originalTarget = $env:WEZBOX_TEST_TARGET
+function Wait-ClientState {
+    param([scriptblock]$Condition)
+    for ($i = 0; $i -lt 100; $i++) {
+        $value = & $Condition
+        if ($value) { return $value }
+        if ($clientProcess -and $clientProcess.HasExited) { throw 'Test connector exited unexpectedly.' }
+        Start-Sleep -Milliseconds 100
+    }
+    throw 'Test client state did not become ready.'
+}
+try {
+    $env:WEZBOX_TEST_TARGET = [string]$clientEcho.Port
+    [IO.Directory]::CreateDirectory("$clientRoot\tools") | Out-Null
+    [IO.Directory]::CreateDirectory("$clientRoot\lib") | Out-Null
+    [IO.Directory]::CreateDirectory($clientDirectory) | Out-Null
+    Copy-Item "$source\lib\*" "$clientRoot\lib"
+    $fake = "$clientRoot\tools\wezterm-gui.exe"
+    Invoke-WezboxNative "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe" @(
+        '/nologo', '/target:exe', "/out:$fake", "$PSScriptRoot\ConnectionFixture.cs") | Out-Null
+    Save-WezboxJson "$clientDirectory\profile.json" @{
+        name = 'Work'; role = 'laptop'; port = 9879; tunnelId = 'test'
+        devtunnel = $fake; pwsh = $shell; weztermDirectory = "$clientRoot\tools"
+        config = "$clientDirectory\wezterm.lua"
+    }
+    $clientProcess = Start-TestProcess $shell @(
+        '-NoProfile', '-File', "$clientRoot\lib\Invoke-Wezbox.ps1", 'Work')
+    $resultFile = "$clientDirectory\reconnect-result.json"
+    Wait-ClientState { Read-WezboxClientState $resultFile } | Out-Null
+    $resultLock = [IO.FileStream]::new($resultFile, 'Open', 'Read', [IO.FileShare]::Read)
+    try {
+        Save-WezboxJson "$clientDirectory\reconnect.json" @{ request = 1; restart = $false }
+        Start-Sleep -Seconds 1
+        Assert (-not $clientProcess.HasExited) 'Prolonged result-file contention does not stop an inactive connector'
+        Assert ((Read-WezboxClientState $resultFile).request -eq 0) 'Locked result keeps its last complete JSON'
+    }
+    finally { $resultLock.Dispose() }
+    $inactive = Wait-ClientState {
+        $value = Read-WezboxClientState $resultFile
+        if ($value -and $value.request -eq 1) { return $value }
+    }
+    Assert $inactive.inactive 'Pending inactive result is published after unlock without another request'
+    $resultLock = [IO.FileStream]::new($resultFile, 'Open', 'Read', [IO.FileShare]::Read)
+    try {
+        $oldPort = Get-WezboxForwardedPort (Read-WezboxSharedText "$clientDirectory\connect.stdout.log") 9879
+        Save-WezboxJson "$clientDirectory\presence.json" @{
+            focused = $true; observed = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        }
+        Save-WezboxJson "$clientDirectory\reconnect.json" @{ request = 2; restart = $true }
+        $recoveredPort = Wait-ClientState {
+            $port = Get-WezboxForwardedPort (Read-WezboxSharedText "$clientDirectory\connect.stdout.log") 9879
+            if ($port -and $port -ne $oldPort) { return $port }
+        }
+        Start-Sleep -Seconds 1
+        Assert (-not $clientProcess.HasExited) 'Result contention after successful tunnel recovery does not stop the connector'
+    }
+    finally { $resultLock.Dispose() }
+    $recovered = Wait-ClientState {
+        $value = Read-WezboxClientState $resultFile
+        if ($value -and $value.request -eq 2) { return $value }
+    }
+    Assert ($recovered.ok -and $recovered.restarted) 'Pending result preserves successful tunnel recovery'
+    Assert ((Get-WezboxForwardedPort (Read-WezboxSharedText "$clientDirectory\connect.stdout.log") 9879) -eq $recoveredPort) 'Publishing pending state does not repeat tunnel recovery'
+}
+finally {
+    $env:WEZBOX_TEST_TARGET = $originalTarget
+    if ($clientProcess) {
+        if (-not $clientProcess.HasExited) { Stop-Process -Id $clientProcess.Id }
+        $clientProcess.WaitForExit(10000) | Out-Null
+        $clientProcess.Dispose()
+    }
+    $clientEcho.Dispose()
+}
+
 Write-WezboxClientConfig "$scratch\retained.lua" $certs Work 19880 -PowerShell $shell `
     -ProfilePath "$scratch\profile with spaces.json"
 if ($WeztermDirectory) {

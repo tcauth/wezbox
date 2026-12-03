@@ -137,6 +137,7 @@ try {
     [WezboxProcessJob]::Include($gui)
     $lastRequest = 0
     $statusId = 0
+    $pendingResult = $null
     while (-not $gui.HasExited) {
         $presence = Read-WezboxClientState $presenceFile
         if ($presence -and $presence.PSObject.Properties['pid'] -and $presence.pid -ne $statusId) {
@@ -149,13 +150,13 @@ try {
         }
         if ($client -and $client.HasExited) { $forwarder.SetTarget(0, $true) }
         $request = Read-WezboxClientState $requestFile
-        if ($request) {
+        if ($request -and $null -eq $pendingResult) {
             if ($request.request -gt $lastRequest) {
                 $lastRequest = $request.request
                 $presence = Read-WezboxClientState $presenceFile
                 if (-not $presence -or -not $presence.focused -or
                     [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $presence.observed -gt 3000) {
-                    Save-WezboxJson $resultFile @{ request = $lastRequest; inactive = $true; ok = $false }
+                    $pendingResult = @{ request = $lastRequest; inactive = $true; ok = $false }
                 }
                 else {
                     try {
@@ -175,13 +176,22 @@ try {
                             $port = $tunnel.port
                         }
                         $forwarder.SetTarget($port, $restarted)
-                        Save-WezboxJson $resultFile @{ request = $lastRequest; ok = $true; restarted = $restarted }
+                        $pendingResult = @{ request = $lastRequest; ok = $true; restarted = $restarted }
                     }
                     catch {
-                        Save-WezboxJson $resultFile @{ request = $lastRequest; ok = $false; error = $_.Exception.Message }
+                        $pendingResult = @{ request = $lastRequest; ok = $false; error = $_.Exception.Message }
                         Write-Warning "Reconnect failed; the window stays open: $($_.Exception.Message)"
                     }
                 }
+            }
+        }
+        if ($null -ne $pendingResult) {
+            try {
+                Save-WezboxJson $resultFile $pendingResult
+                $pendingResult = $null
+            }
+            catch [IO.IOException], [UnauthorizedAccessException] {
+                Write-Warning "Could not publish reconnect result; keeping the window open and retrying: $($_.Exception.Message)"
             }
         }
         Start-Sleep -Milliseconds 200
