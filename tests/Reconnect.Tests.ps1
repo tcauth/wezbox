@@ -101,6 +101,16 @@ try {
     $gui.Refresh()
     $window = $gui.MainWindowHandle
     Assert ($window -ne [IntPtr]::Zero) 'Real retained GUI has a native window'
+    $presenceLock = [IO.FileStream]::new("$directory\presence.json", 'Open', 'Read', [IO.FileShare]::Read)
+    try {
+        $observed = (Read-WezboxClientState "$directory\presence.json").observed
+        Start-Sleep -Seconds 1
+        Assert (-not $connector.HasExited) 'Presence contention does not stop the connector'
+    }
+    finally { $presenceLock.Dispose() }
+    Wait-Condition {
+        (Read-WezboxClientState "$directory\presence.json").observed -gt $observed
+    } | Out-Null
     $remote = @($before | Where-Object { $_.tab_title -ne 'Connection' })[0]
     $marker = 'wezbox-retained-' + [guid]::NewGuid().ToString('N')
     Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', "$directory\wezterm.lua",
@@ -121,7 +131,18 @@ try {
     Assert (@(Get-Panes | Where-Object { $_.tab_title -eq 'Connection' }).Count -eq 1) 'Inactive window retains its local status tab'
     Assert ((Get-WezboxForwardedPort (Read-WezboxSharedText "$directory\connect.stdout.log") 9879) -eq $tunnelPort) 'Inactive window does not restart its tunnel'
     Assert (-not $connector.HasExited) 'Connector survives tunnel process termination'
-    Write-WezboxText $focus '1'
+    $resultLock = [IO.FileStream]::new("$directory\reconnect-result.json", 'Open', 'Read', [IO.FileShare]::Read)
+    try {
+        Write-WezboxText $focus '1'
+        Wait-Condition {
+            $port = Get-WezboxForwardedPort (Read-WezboxSharedText "$directory\connect.stdout.log") 9879
+            $port -and $port -ne $tunnelPort
+        } | Out-Null
+        Start-Sleep -Seconds 1
+        $gui.Refresh()
+        Assert (-not $connector.HasExited -and -not $gui.HasExited -and $gui.MainWindowHandle -eq $window) 'Result contention after recovery preserves connector and original window'
+    }
+    finally { $resultLock.Dispose() }
     $after = @(Wait-Condition {
         $rows = @(Get-Panes)
         if ($rows.Count -eq 2) { return $rows }
