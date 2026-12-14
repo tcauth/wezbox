@@ -23,15 +23,14 @@ return function(config, wezterm, options)
     end
     return panes
   end
-  local function focused()
-    local presence = read_json(options.presence)
-    return presence and presence.focused and
-      math.abs(os.time() - presence.observed / 1000) < 4
+  local function focused(window)
+    if options.is_focused then return options.is_focused(window) end
+    return window:is_focused()
   end
 
   config.default_domain = 'local'
   config.exit_behavior = 'Hold'
-  config.status_update_interval = 500
+  config.status_update_interval = 2000
   wezterm.on('format-window-title', function(tab)
     local prefix = 'WezBox [' .. options.name .. ']'
     if not tab then return prefix end
@@ -55,7 +54,7 @@ return function(config, wezterm, options)
 
   local function recover(window, force)
     local value = state()
-    if window:window_id() ~= value.window or not focused() or value.busy then return end
+    if window:window_id() ~= value.window or not focused(window) or value.busy then return end
     if not force and os.time() < value.next_retry then return end
     local restart = false
     for _, pane in ipairs(remote_panes(window:mux_window())) do
@@ -86,7 +85,7 @@ return function(config, wezterm, options)
       value.started = true
       save(value)
       local ok, failure = pcall(function()
-        if result.inactive or (value.request > 0 and not focused()) then return end
+        if result.inactive or (value.request > 0 and not focused(window)) then return end
         if not result.ok then error(result.error) end
         local tardy = false
         for _, pane in ipairs(remote_panes(mux_window)) do
@@ -114,11 +113,15 @@ return function(config, wezterm, options)
       value.next_retry = os.time() + value.backoff
       save(value)
     end
-    local active = focused()
+    local active = focused(window)
     local was_focused = value.was_focused
-    value.was_focused = active
-    save(value)
+    if active ~= was_focused then
+      value.was_focused = active
+      save(value)
+    end
     if active and not was_focused then recover(window, true) end
+    -- The pinned WezTerm rearms idle status timers through this setter, even
+    -- when the string is unchanged. Keep it; gate expensive work separately.
     if domain:state() == 'Detached' then
       window:set_right_status(options.name .. ': disconnected; activate to reconnect')
       recover(window, false)

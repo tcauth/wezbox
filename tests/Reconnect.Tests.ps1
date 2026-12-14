@@ -69,7 +69,7 @@ try {
     # Instrument only this temporary runtime's OS foreground adapter.
     $runtime = "$root\lib\Invoke-Wezbox.ps1"
     $text = [IO.File]::ReadAllText($runtime)
-    $adapter = '[WezboxConnection]::IsForeground($guiId)'
+    $adapter = '[WezboxConnection]::IsForeground($gui.Id)'
     Assert ($text.Contains($adapter)) 'Test can locate the foreground adapter'
     Write-WezboxText $runtime ($text.Replace($adapter, "([IO.File]::ReadAllText('$focus') -eq '1')"))
     $fixture = "$scratch\fake-tunnel.exe"
@@ -86,12 +86,35 @@ try {
         $value = Read-WezboxClientState "$directory\presence.json"
         if ($value -and $value.PSObject.Properties['socket']) { return $value }
     }
+    $profile = Read-WezboxClientState $profilePath
+    $config = $profile.config
+    Assert ((Split-Path $config -Parent) -eq "$directory\gui") 'Config is isolated from mutable IPC and tunnel logs'
+    # Instrument focus only in this isolated generated Lua configuration.
+    $lua = [IO.File]::ReadAllText($config)
+    $lua = $lua.Replace("  presence = ", @"
+  is_focused = function()
+    local f = io.open($(ConvertTo-WezboxLuaString $focus), 'rb')
+    if not f then return false end
+    local value = f:read('*a'); f:close(); return value == '1'
+  end,
+  presence =
+"@)
+    $reloadCounter = "$directory\reload-count.txt"
+    $lua = $lua.Replace("local wezterm = require 'wezterm'", @"
+local wezterm = require 'wezterm'
+local count_file = $(ConvertTo-WezboxLuaString $reloadCounter)
+local f = io.open(count_file, 'rb')
+local count = f and tonumber(f:read('*a')) or 0
+if f then f:close() end
+f = assert(io.open(count_file, 'wb')); f:write(tostring(count + 1)); f:close()
+"@)
+    Write-WezboxText $config $lua
     $guiId = [int]([IO.Path]::GetFileName($presence.socket).Replace('gui-sock-', ''))
     $gui = Get-Process -Id $guiId
     $env:WEZTERM_UNIX_SOCKET = $presence.socket
     function Get-Panes {
         return @(Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @(
-            '--config-file', "$directory\wezterm.lua", 'cli', '--no-auto-start', 'list', '--format', 'json') |
+            '--config-file', $config, 'cli', '--no-auto-start', 'list', '--format', 'json') |
             ConvertFrom-Json)
     }
     $before = @(Wait-Condition {
@@ -110,21 +133,36 @@ try {
         Assert ($gui.MainWindowTitle -ceq $Expected) "Native window title is $Expected"
     }
     $connectionPane = @($before | Where-Object { $_.tab_title -eq 'Connection' })[0]
-    Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', "$directory\wezterm.lua",
+    Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', $config,
         'cli', '--no-auto-start', 'activate-pane', '--pane-id', "$($connectionPane.pane_id)") | Out-Null
     Assert-WindowTitle 'WezBox [Work] — Connection'
+    $presenceTime = (Get-Item "$directory\presence.json").LastWriteTimeUtc
+    Start-Sleep -Seconds 3
+    Assert ((Get-Item "$directory\presence.json").LastWriteTimeUtc -eq $presenceTime) 'Window identity has no periodic presence writes'
+    Assert (-not $connector.HasExited) 'Event-driven connector remains live while idle'
     $remote = @($before | Where-Object { $_.tab_title -ne 'Connection' })[0]
-    Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', "$directory\wezterm.lua",
+    Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', $config,
         'cli', '--no-auto-start', 'set-tab-title', '--tab-id', "$($remote.tab_id)", 'Remote work') | Out-Null
-    Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', "$directory\wezterm.lua",
+    Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', $config,
         'cli', '--no-auto-start', 'activate-pane', '--pane-id', "$($remote.pane_id)") | Out-Null
     Assert-WindowTitle 'WezBox [Work] — Remote work'
+    $gui.Refresh()
+    $privateBefore = $gui.PrivateMemorySize64
+    $reloads = [IO.File]::ReadAllText($reloadCounter)
+    for ($i = 0; $i -lt 50; $i++) {
+        Save-WezboxJson "$directory\unrelated-state.json" @{ value = $i }
+        Add-Content "$directory\connect.stdout.log" 'test unrelated tunnel diagnostic'
+    }
+    Start-Sleep -Seconds 3
+    $gui.Refresh()
+    Assert ([IO.File]::ReadAllText($reloadCounter) -eq $reloads) 'IPC and tunnel log writes do not reload the GUI config'
+    Assert (($gui.PrivateMemorySize64 - $privateBefore) -lt 64MB) 'IPC-write burst has bounded GUI private-memory growth'
     $marker = 'wezbox-retained-' + [guid]::NewGuid().ToString('N')
-    Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', "$directory\wezterm.lua",
+    Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', $config,
         'cli', '--no-auto-start', 'send-text', '--pane-id', "$($remote.pane_id)",
         "--no-paste", "Write-Output '$marker'`r") | Out-Null
     Wait-Condition {
-        (Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', "$directory\wezterm.lua",
+        (Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', $config,
             'cli', '--no-auto-start', 'get-text', '--pane-id', "$($remote.pane_id)")).Contains($marker)
     } | Out-Null
     $tunnelPort = Get-WezboxForwardedPort (Read-WezboxSharedText "$directory\connect.stdout.log") 9879
@@ -139,7 +177,18 @@ try {
     Assert-WindowTitle 'WezBox [Work] — Connection'
     Assert ((Get-WezboxForwardedPort (Read-WezboxSharedText "$directory\connect.stdout.log") 9879) -eq $tunnelPort) 'Inactive window does not restart its tunnel'
     Assert (-not $connector.HasExited) 'Connector survives tunnel process termination'
-    Write-WezboxText $focus '1'
+    $resultLock = [IO.FileStream]::new("$directory\reconnect-result.json", 'Open', 'Read', [IO.FileShare]::Read)
+    try {
+        Write-WezboxText $focus '1'
+        Wait-Condition {
+            $port = Get-WezboxForwardedPort (Read-WezboxSharedText "$directory\connect.stdout.log") 9879
+            $port -and $port -ne $tunnelPort
+        } | Out-Null
+        Start-Sleep -Seconds 1
+        $gui.Refresh()
+        Assert (-not $connector.HasExited -and -not $gui.HasExited -and $gui.MainWindowHandle -eq $window) 'Result contention after recovery preserves connector and original window'
+    }
+    finally { $resultLock.Dispose() }
     $after = @(Wait-Condition {
         $rows = @(Get-Panes)
         if ($rows.Count -eq 2) { return $rows }
@@ -150,7 +199,7 @@ try {
     # Local pane IDs change during attachment; verify the settled transcript.
     $content = Wait-Condition {
         $remote = @((Get-Panes) | Where-Object { $_.tab_title -ne 'Connection' })[0]
-        $value = Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', "$directory\wezterm.lua",
+        $value = Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', $config,
             'cli', '--no-auto-start', 'get-text', '--pane-id', "$($remote.pane_id)")
         if ($value.Contains($marker)) { return $value }
     }
@@ -168,12 +217,28 @@ try {
 }
 catch {
     Write-Host "Reconnect test failure: $($_.Exception.Message)"
+    # Distinguish process exit from a changed HWND without masking the original failure.
+    try {
+        if ($gui) {
+            $gui.Refresh()
+            $expectedWindow = Get-Variable window -ValueOnly -ErrorAction SilentlyContinue
+            Write-Host ("GUI pid={0}, exited={1}, expected HWND={2}, actual HWND={3}, title='{4}'" -f
+                $gui.Id, $gui.HasExited, $expectedWindow, $gui.MainWindowHandle, $gui.MainWindowTitle)
+            if ($gui.HasExited) { Write-Host "GUI exit code: $($gui.ExitCode)" }
+        }
+        if ($connector) {
+            $connector.Refresh()
+            Write-Host "Connector pid=$($connector.Id), exited=$($connector.HasExited)"
+            if ($connector.HasExited) { Write-Host "Connector exit code: $($connector.ExitCode)" }
+        }
+    }
+    catch { Write-Host "Could not collect process diagnostics: $($_.Exception.Message)" }
     foreach ($name in @('presence.json', 'reconnect.json', 'reconnect-result.json', 'connect.stderr.log')) {
         $path = "$directory\$name"
         if (Test-Path $path) { Write-Host "$name : $(Read-WezboxSharedText $path)" }
     }
     if ($gui -and -not $gui.HasExited) {
-        Write-Host (Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', "$directory\wezterm.lua",
+        Write-Host (Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', $config,
             'cli', '--no-auto-start', 'get-text', '--pane-id', '0'))
     }
     throw

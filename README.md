@@ -78,6 +78,14 @@ Failed recovery retries with backoff while the window is focused; inactive
 windows do not restart their tunnels. Closing the connector is still an explicit
 disconnect; reopen it with `wezbox Work`.
 
+The persistent helper waits on C# filesystem/process events rather than polling
+JSON every 200 ms. The local status tab publishes its identity once and sleeps;
+window focus comes directly from WezTerm. Lua checks reconnect results every two
+seconds (or immediately on focus) without rewriting unchanged shared state.
+Generated GUI configuration lives in `profiles\NAME\gui\`, separate from mutable
+IPC and tunnel logs: the pinned WezTerm watches its config's parent directory,
+so placing those files together would repeatedly reload the GUI configuration.
+
 Both machines must already be logged into Dev Tunnel with the **same account**.
 Setup never initiates interactive authentication. If needed, explicitly run
 `devtunnel user login` on each machine and rerun setup. If the CLI was downloaded
