@@ -331,7 +331,7 @@ return {
 
 function Write-WezboxClientConfig {
     param([string]$Path, [string]$Certificates, [string]$Name, [int]$Port,
-        [string]$PowerShell, [string]$ProfilePath)
+        [string]$PowerShell, [string]$ProfilePath, [string]$PipeName)
     Assert-WezboxName $Name
     $cert = ConvertTo-WezboxLuaString $Certificates
     Write-WezboxText $Path @"
@@ -349,18 +349,28 @@ local config = {
 "@
     if ($ProfilePath) {
         if (-not $PowerShell) { throw 'Persistent client requires a PowerShell executable.' }
-        $directory = Split-Path $ProfilePath -Parent
+        if (-not $PipeName) { $PipeName = 'wezbox-' + [guid]::NewGuid().ToString('N') }
+        if ($PipeName -notmatch '^wezbox-[a-f0-9]{32}$') { throw 'Invalid local pipe identity.' }
         $options = @"
 local wezterm = require 'wezterm'
+local appearance = wezterm.home_dir .. '/.config/wezterm/appearance.lua'
+wezterm.add_to_config_reload_watch_list(appearance)
+local appearance_file = io.open(appearance, 'rb')
+if appearance_file then
+  appearance_file:close()
+  dofile(appearance)(config, wezterm)
+end
+config.enable_tab_bar = true
+config.tab_bar_at_bottom = false
+config.hide_tab_bar_if_only_one_tab = false
 dofile($(ConvertTo-WezboxLuaString "$PSScriptRoot\RetainedClient.lua"))(config, wezterm, {
   name = '$Name',
-  presence = $(ConvertTo-WezboxLuaString "$directory\presence.json"),
-  request = $(ConvertTo-WezboxLuaString "$directory\reconnect.json"),
-  result = $(ConvertTo-WezboxLuaString "$directory\reconnect-result.json"),
+  pipe = '$PipeName',
   status_command = {
     $(ConvertTo-WezboxLuaString $PowerShell), '-NoLogo', '-NoProfile', '-File',
     $(ConvertTo-WezboxLuaString "$PSScriptRoot\Invoke-Wezbox.ps1"),
     '-Mode', 'ConnectionStatus', '-ProfilePath', $(ConvertTo-WezboxLuaString $ProfilePath),
+    '-PipeName', '$PipeName',
   },
 })
 "@
@@ -424,7 +434,7 @@ function Install-WezboxRuntime {
         [IO.Directory]::CreateDirectory((Join-Path $InstallRoot $directory)) | Out-Null
     }
     foreach ($file in @('Wezbox.psm1', 'Bootstrap.ps1', 'Invoke-Wezbox.ps1', 'ProcessJob.cs',
-            'Connection.cs', 'RetainedClient.lua')) {
+            'Connection.cs', 'ClientEvents.cs', 'RetainedClient.lua')) {
         if ([IO.Path]::GetFullPath("$SourceRoot\lib\$file") -ne [IO.Path]::GetFullPath("$InstallRoot\lib\$file")) {
             Copy-Item "$SourceRoot\lib\$file" "$InstallRoot\lib\$file" -Force
         }
