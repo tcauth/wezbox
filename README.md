@@ -78,10 +78,19 @@ Failed recovery retries with backoff while the window is focused; inactive
 windows do not restart their tunnels. Closing the connector is still an explicit
 disconnect; reopen it with `wezbox Work`.
 
-The persistent helper waits on C# filesystem/process events rather than polling
-JSON every 200 ms. The local status tab publishes its identity once and sleeps;
-window focus comes directly from WezTerm. Lua checks reconnect results every two
-seconds (or immediately on focus) without rewriting unchanged shared state.
+The persistent helper waits on C# named-pipe/process events rather than polling
+files. A random, current-user-only Windows named pipe carries bounded JSON
+request/reply frames (maximum 4096 bytes). The local Connection tab bridges pane
+input to the pipe and pushes replies through WezTerm user-variable events;
+blocking pipe I/O never runs in GUI callbacks. Only that local pane can deliver
+reconnect replies. Requests are correlated, duplicate replies cannot reattach,
+and retrying the latest request does not repeat tunnel recovery.
+
+Window focus comes directly from WezTerm. The two-second status callback checks
+in-memory connection state and schedules disconnected retries; it does not read
+reconnect files. `presence.json` remains one-time window identity/discovery
+metadata, not a heartbeat or reconnect message channel. Legacy `reconnect.json`
+and `reconnect-result.json` files are ignored, even when locked.
 Generated GUI configuration lives in `profiles\NAME\gui\`, separate from mutable
 IPC and tunnel logs: the pinned WezTerm watches its config's parent directory,
 so placing those files together would repeatedly reload the GUI configuration.

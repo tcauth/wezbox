@@ -11,6 +11,9 @@ $server = $null
 $connector = $null
 $gui = $null
 $tunnel = $null
+$requestLock = $null
+$resultLock = $null
+$script:checks = 0
 $originalSocket = $env:WEZTERM_UNIX_SOCKET
 $originalUser = $env:USER
 $originalTarget = $env:WEZBOX_TEST_TARGET
@@ -18,6 +21,7 @@ $originalTarget = $env:WEZBOX_TEST_TARGET
 function Assert {
     param([bool]$Condition, [string]$Message)
     if (-not $Condition) { throw "FAIL: $Message" }
+    $script:checks++
 }
 
 function Wait-Condition {
@@ -91,13 +95,13 @@ try {
     Assert ((Split-Path $config -Parent) -eq "$directory\gui") 'Config is isolated from mutable IPC and tunnel logs'
     # Instrument focus only in this isolated generated Lua configuration.
     $lua = [IO.File]::ReadAllText($config)
-    $lua = $lua.Replace("  presence = ", @"
+    $lua = $lua.Replace("  pipe = ", @"
   is_focused = function()
     local f = io.open($(ConvertTo-WezboxLuaString $focus), 'rb')
     if not f then return false end
     local value = f:read('*a'); f:close(); return value == '1'
   end,
-  presence =
+  pipe =
 "@)
     $reloadCounter = "$directory\reload-count.txt"
     $lua = $lua.Replace("local wezterm = require 'wezterm'", @"
@@ -177,18 +181,14 @@ f = assert(io.open(count_file, 'wb')); f:write(tostring(count + 1)); f:close()
     Assert-WindowTitle 'WezBox [Work] — Connection'
     Assert ((Get-WezboxForwardedPort (Read-WezboxSharedText "$directory\connect.stdout.log") 9879) -eq $tunnelPort) 'Inactive window does not restart its tunnel'
     Assert (-not $connector.HasExited) 'Connector survives tunnel process termination'
-    $resultLock = [IO.FileStream]::new("$directory\reconnect-result.json", 'Open', 'Read', [IO.FileShare]::Read)
-    try {
-        Write-WezboxText $focus '1'
-        Wait-Condition {
-            $port = Get-WezboxForwardedPort (Read-WezboxSharedText "$directory\connect.stdout.log") 9879
-            $port -and $port -ne $tunnelPort
-        } | Out-Null
-        Start-Sleep -Seconds 1
-        $gui.Refresh()
-        Assert (-not $connector.HasExited -and -not $gui.HasExited -and $gui.MainWindowHandle -eq $window) 'Result contention after recovery preserves connector and original window'
-    }
-    finally { $resultLock.Dispose() }
+    Assert (-not (Test-Path "$directory\reconnect.json") -and
+        -not (Test-Path "$directory\reconnect-result.json")) 'Reconnect uses no request/result files'
+    # Even locked legacy filenames must not participate in named-pipe recovery.
+    Write-WezboxText "$directory\reconnect.json" 'legacy-locked'
+    Write-WezboxText "$directory\reconnect-result.json" 'legacy-locked'
+    $requestLock = [IO.FileStream]::new("$directory\reconnect.json", 'Open', 'Read', [IO.FileShare]::None)
+    $resultLock = [IO.FileStream]::new("$directory\reconnect-result.json", 'Open', 'Read', [IO.FileShare]::None)
+    Write-WezboxText $focus '1'
     $after = @(Wait-Condition {
         $rows = @(Get-Panes)
         if ($rows.Count -eq 2) { return $rows }
@@ -204,6 +204,10 @@ f = assert(io.open(count_file, 'wb')); f:write(tostring(count + 1)); f:close()
         if ($value.Contains($marker)) { return $value }
     }
     Assert ($content.Contains($marker)) 'Existing remote shell transcript survives tunnel recovery'
+    $requestLock.Dispose(); $requestLock = $null
+    $resultLock.Dispose(); $resultLock = $null
+    Assert ([IO.File]::ReadAllText("$directory\reconnect.json") -eq 'legacy-locked' -and
+        [IO.File]::ReadAllText("$directory\reconnect-result.json") -eq 'legacy-locked') 'Locked legacy files are never read or overwritten'
     Assert-WindowTitle 'WezBox [Work] — Remote work'
     $newPort = Get-WezboxForwardedPort (Read-WezboxSharedText "$directory\connect.stdout.log") 9879
     Assert ($newPort -ne $tunnelPort) 'Recovery follows a changed tunnel forwarding port'
@@ -213,7 +217,7 @@ f = assert(io.open(count_file, 'wb')); f:write(tostring(count + 1)); f:close()
     Stop-Process -Id $connector.Id
     $connector.WaitForExit()
     Assert ($gui.WaitForExit(10000)) 'Explicit connector stop ends its owned GUI'
-    Write-Host 'PASS: retained native GUI, >60-second outage, foreground recovery and remote shell preservation'
+    Write-Host "PASS: $script:checks checks: named-pipe bridge, retained GUI, >60-second outage and remote shell preservation"
 }
 catch {
     Write-Host "Reconnect test failure: $($_.Exception.Message)"
@@ -233,7 +237,7 @@ catch {
         }
     }
     catch { Write-Host "Could not collect process diagnostics: $($_.Exception.Message)" }
-    foreach ($name in @('presence.json', 'reconnect.json', 'reconnect-result.json', 'connect.stderr.log')) {
+    foreach ($name in @('presence.json', 'connect.stderr.log')) {
         $path = "$directory\$name"
         if (Test-Path $path) { Write-Host "$name : $(Read-WezboxSharedText $path)" }
     }
@@ -244,6 +248,8 @@ catch {
     throw
 }
 finally {
+    if ($requestLock) { $requestLock.Dispose() }
+    if ($resultLock) { $resultLock.Dispose() }
     $env:WEZTERM_UNIX_SOCKET = $originalSocket
     $env:USER = $originalUser
     $env:WEZBOX_TEST_TARGET = $originalTarget

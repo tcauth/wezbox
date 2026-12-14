@@ -1,19 +1,9 @@
 return function(config, wezterm, options)
-  local function read_json(path)
-    local file = io.open(path, 'rb')
-    if not file then return nil end
-    local content = file:read('*a')
-    file:close()
-    local ok, value = pcall(wezterm.json_parse, content)
-    if ok then return value end
-  end
-  local key = 'wezbox-' .. options.request
+  local key = 'wezbox-' .. (options.pipe or options.name)
   local function state()
     return wezterm.GLOBAL[key] or { request = 0, next_retry = 0, backoff = 2 }
   end
-  local function save(value)
-    wezterm.GLOBAL[key] = value
-  end
+  local function save(value) wezterm.GLOBAL[key] = value end
   local function remote_panes(window)
     local panes = {}
     for _, tab in ipairs(window:tabs()) do
@@ -27,6 +17,13 @@ return function(config, wezterm, options)
     if options.is_focused then return options.is_focused(window) end
     return window:is_focused()
   end
+  local function anchor_pane(window, id)
+    for _, tab in ipairs(window:mux_window():tabs()) do
+      for _, pane in ipairs(tab:panes()) do
+        if pane:pane_id() == id then return pane end
+      end
+    end
+  end
 
   config.default_domain = 'local'
   config.exit_behavior = 'Hold'
@@ -35,9 +32,7 @@ return function(config, wezterm, options)
     local prefix = 'WezBox [' .. options.name .. ']'
     if not tab then return prefix end
     local title = tab.tab_title
-    if not title or title == '' then
-      title = tab.active_pane and tab.active_pane.title or ''
-    end
+    if not title or title == '' then title = tab.active_pane and tab.active_pane.title or '' end
     if title == '' then return prefix end
     return prefix .. ' — ' .. title
   end)
@@ -54,79 +49,88 @@ return function(config, wezterm, options)
 
   local function recover(window, force)
     local value = state()
-    if window:window_id() ~= value.window or not focused(window) or value.busy then return end
+    if window:window_id() ~= value.window or not value.started or
+      not focused(window) or value.busy then return end
     if not force and os.time() < value.next_retry then return end
     local restart = false
     for _, pane in ipairs(remote_panes(window:mux_window())) do
       local meta = pane:get_metadata() or {}
       if meta.is_tardy and (meta.since_last_response_ms or 0) > 15000 then restart = true end
     end
+    local anchor = anchor_pane(window, value.anchor)
+    if not anchor then return end
     value.request = value.request + 1
-    local file = assert(io.open(options.request .. '.new', 'wb'))
-    file:write(wezterm.json_encode { request = value.request, restart = restart })
-    file:close()
-    -- The connector only reads this file; it is replaced before recording the new request.
-    os.remove(options.request)
-    assert(os.rename(options.request .. '.new', options.request))
     value.busy = true
     save(value)
+    -- This writes to the local status pane only. The C# bridge owns blocking
+    -- named-pipe I/O; no pipe/file reads run in WezTerm's GUI callbacks.
+    anchor:send_text(wezterm.json_encode { request = value.request, restart = restart } .. '\r')
   end
 
-  wezterm.on('window-focus-changed', function(window)
-    recover(window, true)
-  end)
+  local function receive(window, pane, name, text)
+    local value = state()
+    -- Remote panes can emit OSC too; only our local Connection pane may reply.
+    if name ~= 'wezbox_result' or pane:pane_id() ~= value.anchor or
+      window:window_id() ~= value.window or #text > 4096 then return end
+    local parsed, result = pcall(wezterm.json_parse, text)
+    if not parsed or type(result) ~= 'table' or result.request ~= value.request or
+      value.completing or not (value.busy or not value.started) then return end
+    value.started = true
+    value.busy = true
+    value.completing = true
+    save(value)
+    local ok, failure = pcall(function()
+      if result.inactive or (value.request > 0 and not focused(window)) then return end
+      if not result.ok then error(result.error or 'Local connection helper rejected the request') end
+      local domain = wezterm.mux.get_domain(options.name)
+      local mux_window = window:mux_window()
+      local tardy = false
+      for _, remote in ipairs(remote_panes(mux_window)) do
+        local meta = remote:get_metadata() or {}
+        if meta.is_tardy and (meta.since_last_response_ms or 0) > 2000 then tardy = true end
+      end
+      if result.restarted or tardy then domain:detach() end
+      if domain:state() == 'Detached' then
+        domain:attach(mux_window)
+        local panes = remote_panes(mux_window)
+        if #panes == 0 then
+          local _, remote = mux_window:spawn_tab { domain = { DomainName = options.name } }
+          remote:activate()
+        else panes[1]:activate() end
+      end
+    end)
+    value = state()
+    value.busy = false
+    value.completing = false
+    if ok then value.backoff = 2 else
+      value.backoff = math.min(value.backoff * 2, 30)
+      wezterm.log_error('Wezbox reconnect: ' .. tostring(failure))
+    end
+    value.next_retry = os.time() + value.backoff
+    save(value)
+  end
+  wezterm.on('user-var-changed', receive)
+  wezterm.on('window-focus-changed', function(window) recover(window, true) end)
   wezterm.on('update-status', function(window)
     local value = state()
     if window:window_id() ~= value.window then return end
-    local domain = wezterm.mux.get_domain(options.name)
-    local mux_window = window:mux_window()
-    local result = read_json(options.result)
-    if result and result.request == value.request and (value.busy or not value.started) then
-      value.started = true
-      save(value)
-      local ok, failure = pcall(function()
-        if result.inactive or (value.request > 0 and not focused(window)) then return end
-        if not result.ok then error(result.error) end
-        local tardy = false
-        for _, pane in ipairs(remote_panes(mux_window)) do
-          local meta = pane:get_metadata() or {}
-          if meta.is_tardy and (meta.since_last_response_ms or 0) > 2000 then tardy = true end
-        end
-        if result.restarted or tardy then domain:detach() end
-        if domain:state() == 'Detached' then
-          domain:attach(mux_window)
-          local panes = remote_panes(mux_window)
-          if #panes == 0 then
-            local _, pane = mux_window:spawn_tab { domain = { DomainName = options.name } }
-            pane:activate()
-          else
-            panes[1]:activate()
-          end
-        end
-      end)
-      value = state()
-      value.busy = false
-      if ok then value.backoff = 2 else
-        value.backoff = math.min(value.backoff * 2, 30)
-        wezterm.log_error('Wezbox reconnect: ' .. tostring(failure))
-      end
-      value.next_retry = os.time() + value.backoff
-      save(value)
+    -- An initial bridge event may precede gui-startup or a config reload.
+    -- Recover it from the local pane's in-memory user variable, never a file.
+    if not value.started then
+      local anchor = anchor_pane(window, value.anchor)
+      local text = anchor and anchor:get_user_vars().wezbox_result
+      if text then receive(window, anchor, 'wezbox_result', text); value = state() end
     end
     local active = focused(window)
     local was_focused = value.was_focused
-    if active ~= was_focused then
-      value.was_focused = active
-      save(value)
-    end
+    if active ~= was_focused then value.was_focused = active; save(value) end
     if active and not was_focused then recover(window, true) end
-    -- The pinned WezTerm rearms idle status timers through this setter, even
-    -- when the string is unchanged. Keep it; gate expensive work separately.
+    local domain = wezterm.mux.get_domain(options.name)
+    -- Pinned WezTerm rearms its idle timer through this setter. It now checks
+    -- only in-memory state; reconnect responses arrive as pushed GUI events.
     if domain:state() == 'Detached' then
       window:set_right_status(options.name .. ': disconnected; activate to reconnect')
       recover(window, false)
-    else
-      window:set_right_status('')
-    end
+    else window:set_right_status('') end
   end)
 end
