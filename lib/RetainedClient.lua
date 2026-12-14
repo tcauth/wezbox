@@ -32,6 +32,16 @@ return function(config, wezterm, options)
   config.default_domain = 'local'
   config.exit_behavior = 'Hold'
   config.status_update_interval = 500
+  wezterm.on('format-window-title', function(tab)
+    local prefix = 'WezBox [' .. options.name .. ']'
+    if not tab then return prefix end
+    local title = tab.tab_title
+    if not title or title == '' then
+      title = tab.active_pane and tab.active_pane.title or ''
+    end
+    if title == '' then return prefix end
+    return prefix .. ' — ' .. title
+  end)
   wezterm.on('gui-startup', function()
     local tab, pane, window = wezterm.mux.spawn_window {
       domain = { DomainName = 'local' }, args = options.status_command,

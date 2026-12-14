@@ -101,7 +101,24 @@ try {
     $gui.Refresh()
     $window = $gui.MainWindowHandle
     Assert ($window -ne [IntPtr]::Zero) 'Real retained GUI has a native window'
+    function Assert-WindowTitle {
+        param([string]$Expected)
+        Wait-Condition {
+            $gui.Refresh()
+            $gui.MainWindowTitle -ceq $Expected
+        } | Out-Null
+        Assert ($gui.MainWindowTitle -ceq $Expected) "Native window title is $Expected"
+    }
+    $connectionPane = @($before | Where-Object { $_.tab_title -eq 'Connection' })[0]
+    Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', "$directory\wezterm.lua",
+        'cli', '--no-auto-start', 'activate-pane', '--pane-id', "$($connectionPane.pane_id)") | Out-Null
+    Assert-WindowTitle 'WezBox [Work] — Connection'
     $remote = @($before | Where-Object { $_.tab_title -ne 'Connection' })[0]
+    Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', "$directory\wezterm.lua",
+        'cli', '--no-auto-start', 'set-tab-title', '--tab-id', "$($remote.tab_id)", 'Remote work') | Out-Null
+    Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', "$directory\wezterm.lua",
+        'cli', '--no-auto-start', 'activate-pane', '--pane-id', "$($remote.pane_id)") | Out-Null
+    Assert-WindowTitle 'WezBox [Work] — Remote work'
     $marker = 'wezbox-retained-' + [guid]::NewGuid().ToString('N')
     Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', "$directory\wezterm.lua",
         'cli', '--no-auto-start', 'send-text', '--pane-id', "$($remote.pane_id)",
@@ -119,6 +136,7 @@ try {
     $gui.Refresh()
     Assert (-not $gui.HasExited -and $gui.MainWindowHandle -eq $window) 'Same window survives beyond the mux client timeout'
     Assert (@(Get-Panes | Where-Object { $_.tab_title -eq 'Connection' }).Count -eq 1) 'Inactive window retains its local status tab'
+    Assert-WindowTitle 'WezBox [Work] — Connection'
     Assert ((Get-WezboxForwardedPort (Read-WezboxSharedText "$directory\connect.stdout.log") 9879) -eq $tunnelPort) 'Inactive window does not restart its tunnel'
     Assert (-not $connector.HasExited) 'Connector survives tunnel process termination'
     Write-WezboxText $focus '1'
@@ -137,6 +155,7 @@ try {
         if ($value.Contains($marker)) { return $value }
     }
     Assert ($content.Contains($marker)) 'Existing remote shell transcript survives tunnel recovery'
+    Assert-WindowTitle 'WezBox [Work] — Remote work'
     $newPort = Get-WezboxForwardedPort (Read-WezboxSharedText "$directory\connect.stdout.log") 9879
     Assert ($newPort -ne $tunnelPort) 'Recovery follows a changed tunnel forwarding port'
     $tunnel.Dispose()

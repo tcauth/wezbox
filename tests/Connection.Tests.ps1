@@ -62,4 +62,12 @@ Write-WezboxClientConfig "$scratch\retained.lua" $certs Work 19880 -PowerShell $
 if ($WeztermDirectory) {
     $keys = Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', "$scratch\retained.lua", 'show-keys')
     Assert (-not [string]::IsNullOrWhiteSpace($keys)) 'Actual WezTerm parses retained client configuration'
+    Write-WezboxText "$scratch\window-title-tests.lua" @"
+dofile($(ConvertTo-WezboxLuaString "$PSScriptRoot\WindowTitle.Tests.lua"))(
+  $(ConvertTo-WezboxLuaString "$source\lib\RetainedClient.lua"))
+return {}
+"@
+    $keys = Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @(
+        '--config-file', "$scratch\window-title-tests.lua", 'show-keys')
+    Assert (-not [string]::IsNullOrWhiteSpace($keys)) 'Window title formatter passes Lua regression tests'
 }
