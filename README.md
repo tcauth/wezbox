@@ -64,6 +64,11 @@ wezbox list
 wezbox stop Work
 ```
 
+The WezTerm window title shows the local profile alias and active tab title,
+for example `WezBox [Work] — PowerShell`. The profile stays visible when switching
+tabs and on the `Connection` tab during a disconnect. Ordinary local WezTerm
+windows are unaffected.
+
 Keep the connector terminal running while using its WezTerm window.
 Stopping the connector disconnects its window, **not the remote mux or shells**.
 Sleep, tunnel expiry and transport loss no longer close the WezTerm window:
