@@ -67,6 +67,11 @@ public static class WezboxFakeTunnel
 {
     public static int Main(string[] args)
     {
+        if (Array.IndexOf(args, "start") >= 0)
+        {
+            Thread.Sleep(Timeout.Infinite);
+            return 0;
+        }
         if (args.Length > 0 && args[0] == "user")
         {
             Console.WriteLine("{\"status\":\"Logged in\"}");
