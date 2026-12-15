@@ -117,6 +117,36 @@ the GUI's address stable when a restarted tunnel chooses a different local port.
 TLS remains end-to-end; certificate and hostname verification are unchanged,
 and established forwarding connections have no idle timeout.
 
+## Paste a screenshot into a server agent
+
+After installing this version on the **laptop**, copy an image (for example with
+Windows Snipping Tool), select the remote agent's pane, and press
+**Ctrl+Alt+Shift+V**. A local `Paste image` tab captures the Windows image clipboard
+and uploads a PNG through the existing authenticated mux connection. When the
+upload succeeds, focus returns to the original pane and a quoted **DevBox-local
+image path** is pasted there. Add your question and submit it yourself: the
+shortcut never presses Enter or sends shell commands to the agent pane. Ordinary
+text paste is unchanged. The receiving agent must support reading local images.
+
+No SSH server, extra tunnel port, credentials, or host reinstall is needed. A
+short-lived Windows PowerShell receiver runs in a separate remote tab; bounded,
+acknowledged frames, a length limit and SHA-256 verification guard the transfer.
+The receiver suppresses image-data echo and is closed after success or failure.
+Failures stay visible in the local helper tab and do not paste a partial path.
+Select an attached, responsive pane belonging to this profile; the local
+Connection tab and other domains cannot initiate an upload.
+
+Images are limited to **8 MiB after PNG encoding** and **40 million pixels**.
+The laptop does not save a clipboard image file. Uploaded images remain in a
+private, randomly named directory under the DevBox user's
+`%LOCALAPPDATA%\Wezbox\clipboard` so the agent can read them later. Delete those
+image directories when no longer needed; successful uploads are not automatically
+expired. Containers/WSL need an accessible mapping of that Windows path. Clipboard
+files, text-only clipboard contents, and non-Windows hosts are not supported.
+Large images can take time because this deliberately uses the terminal transport,
+not a bulk file-transfer service. Avoid typing into or closing the temporary tabs
+during an upload.
+
 ## What setup changes
 
 - DevBox: installs headless WezTerm only, binds mux to `127.0.0.1`, creates a
@@ -182,3 +212,8 @@ The optional `tests\Reconnect.Tests.ps1` exercises a real isolated GUI and TLS
 mux, retains its window beyond the 60-second client timeout, then checks recovery
 after a foreground-state transition. It controls the foreground adapter because
 Windows can deny synthetic activation; it never uses your real tunnels.
+
+`tests\ImageUpload.Integration.Tests.ps1 -WeztermDirectory <portable-runtime>`
+checks clipboard-image transport with a real isolated GUI and TLS mux, including
+a multi-frame PNG, private output permissions and path paste without submitting.
+It generates its own image and does not read or modify the Windows clipboard.

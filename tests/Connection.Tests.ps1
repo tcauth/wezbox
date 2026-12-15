@@ -82,4 +82,12 @@ return {}
     $keys = Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @(
         '--config-file', "$scratch\retained-client-tests.lua", 'show-keys')
     Assert (-not [string]::IsNullOrWhiteSpace($keys)) 'Idle, focus-storm and asynchronous reconnect Lua regressions pass'
+    Write-WezboxText "$scratch\clipboard-image-tests.lua" @"
+dofile($(ConvertTo-WezboxLuaString "$PSScriptRoot\ClipboardImage.Tests.lua"))(
+  $(ConvertTo-WezboxLuaString "$source\lib\ClipboardImage.lua"))
+return {}
+"@
+    $keys = Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @(
+        '--config-file', "$scratch\clipboard-image-tests.lua", 'show-keys')
+    Assert (-not [string]::IsNullOrWhiteSpace($keys)) 'Clipboard shortcut keeps uploads local and rejects wrong or disconnected panes'
 }
