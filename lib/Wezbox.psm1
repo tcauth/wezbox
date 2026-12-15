@@ -373,6 +373,14 @@ dofile($(ConvertTo-WezboxLuaString "$PSScriptRoot\RetainedClient.lua"))(config, 
     '-PipeName', '$PipeName',
   },
 })
+dofile($(ConvertTo-WezboxLuaString "$PSScriptRoot\ClipboardImage.lua"))(config, wezterm, {
+  name = '$Name',
+  command = {
+    $(ConvertTo-WezboxLuaString $PowerShell), '-NoLogo', '-NoProfile', '-STA', '-File',
+    $(ConvertTo-WezboxLuaString "$PSScriptRoot\Paste-ClipboardImage.ps1"),
+    '-ProfilePath', $(ConvertTo-WezboxLuaString $ProfilePath),
+  },
+})
 "@
         [IO.File]::AppendAllText($Path, "`n$options`n", [Text.UTF8Encoding]::new($false))
     }
@@ -434,7 +442,8 @@ function Install-WezboxRuntime {
         [IO.Directory]::CreateDirectory((Join-Path $InstallRoot $directory)) | Out-Null
     }
     foreach ($file in @('Wezbox.psm1', 'Bootstrap.ps1', 'Invoke-Wezbox.ps1', 'ProcessJob.cs',
-            'Connection.cs', 'ClientEvents.cs', 'RetainedClient.lua')) {
+            'Connection.cs', 'ClientEvents.cs', 'RetainedClient.lua', 'ClipboardImage.lua',
+            'ClipboardImage.psm1', 'Paste-ClipboardImage.ps1', 'Receive-ClipboardImage.ps1')) {
         if ([IO.Path]::GetFullPath("$SourceRoot\lib\$file") -ne [IO.Path]::GetFullPath("$InstallRoot\lib\$file")) {
             Copy-Item "$SourceRoot\lib\$file" "$InstallRoot\lib\$file" -Force
         }

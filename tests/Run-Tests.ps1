@@ -143,6 +143,7 @@ Start-Sleep 90
     $process = $null
     . "$PSScriptRoot\Provisioning.Tests.ps1"
     . "$PSScriptRoot\Connection.Tests.ps1"
+    . "$PSScriptRoot\ClipboardImage.Tests.ps1"
 
     if ($WeztermDirectory) {
         $keys = Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', "$scratch\client.lua", 'show-keys')
