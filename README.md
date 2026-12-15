@@ -134,6 +134,54 @@ name or port fails instead of replacing another connection. The host health chec
 restarts only a disconnected tunnel after two failed checks. It starts a stopped
 mux but never restarts a live mux.
 
+## Optional Windows mux stack workaround
+
+For repeated `0xc00000fd` (stack overflow) crashes on the pinned unsigned Windows
+mux, this source checkout includes an **opt-in mitigation**, not a confirmed fix
+for [upstream issue #7861](https://github.com/wezterm/wezterm/issues/7861). It raises
+the executable's default stack reserve from 1 MiB to 8 MiB while leaving its
+4 KiB initial commit unchanged. Reserved address space is not an immediate 8 MiB
+physical-memory allocation. `RUST_MIN_STACK` is not equivalent: it does not set
+the Windows main thread's stack size. More stack will not fix infinite recursion.
+
+From this checkout, using PowerShell 7.4 or newer on the Windows x64 DevBox:
+
+```powershell
+pwsh -NoProfile -File .\set-mux-stack.ps1 `
+    -ProfilePath "$env:LOCALAPPDATA\Wezbox\profiles\Work\profile.json" -StackReserveMiB 8
+```
+
+Use the exact existing **host** profile path (including a custom install root).
+The command verifies all four original runtime files against `dependencies.json`,
+rejects signed/unsupported mux inputs, and creates a separate profile-private
+runtime. Shared upstream files and other profiles stay untouched. It selects the
+copy through the profile's existing `weztermDirectory` field and records hashes
+and the original path for rollback. Repeat enable verifies and reuses that copy;
+conflicting files fail rather than being overwritten. Do not edit the profile or
+run setup concurrently with this maintenance command; its lock coordinates only
+other invocations of the same command.
+
+**No mux is restarted.** Selection applies on the next mux start, including
+an automatic recovery start. A currently running mux retains its old stack.
+Restarting mux ends every shell it hosts, so save work before separately arranging
+a restart. This command does not touch tasks, tunnels, PATH, pairing or certificates.
+Do not rerun host setup merely to activate it: setup can provision services and
+start stopped tasks. The pinned release installer does not include unreleased
+source-checkout changes automatically.
+
+Rollback selects the verified original runtime on the next start:
+
+```powershell
+pwsh -NoProfile -File .\set-mux-stack.ps1 `
+    -ProfilePath "$env:LOCALAPPDATA\Wezbox\profiles\Work\profile.json" -StackReserveMiB 0
+```
+
+Rollback uses recorded original hashes, preserves unrelated profile settings,
+and leaves the derived files in place so a running mux is not disturbed. Do not
+delete a runtime while a process uses it. Track recurrence only after confirming
+the next mux runs from the selected directory. This helper targets repo-managed
+host profiles; it does not discover or modify older custom mux launchers.
+
 ## Security and limitations
 
 The connection requires both Dev Tunnel account authorization and a client

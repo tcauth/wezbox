@@ -141,6 +141,7 @@ Start-Sleep 90
     $childProcess.Dispose()
     $process.Dispose()
     $process = $null
+    . "$PSScriptRoot\MuxStack.Tests.ps1"
     . "$PSScriptRoot\Provisioning.Tests.ps1"
     . "$PSScriptRoot\Connection.Tests.ps1"
 
