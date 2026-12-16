@@ -95,7 +95,55 @@ Generated GUI configuration lives in `profiles\NAME\gui\`, separate from mutable
 IPC and tunnel logs: the pinned WezTerm watches its config's parent directory,
 so placing those files together would repeatedly reload the GUI configuration.
 
-Both machines must already be logged into Dev Tunnel with the **same account**.
+### Optional Kettlebridge phone approval (source preview)
+
+The default commands above remain the legacy pairing/owner-login mode. An updated
+source installation can opt into a separate native client, including on a fresh
+machine without a `.wezbox` pairing archive or a client-side owner login:
+
+```powershell
+.\setup-laptop.ps1 -Kettlebridge -Name Jarvis -Broker https://TRUSTED-BROKER -NoConnect
+wezbox Jarvis --kettlebridge --broker https://TRUSTED-BROKER
+wezbox Jarvis --kettlebridge
+wezbox stop Jarvis --kettlebridge
+```
+
+The broker must already register that target and the phone must already have a
+host-enrolled Kettlebridge session. The alias does not discover a broker globally:
+provide its trusted HTTPS origin once (or answer the first-use prompt). Existing
+laptop profiles can use `--kettlebridge` without changing their default mode.
+
+A local IPv4-loopback browser page shows a bundled QR, comparison code and status.
+Compare the code on the trusted phone before explicitly approving. Scanning alone
+never enrolls or approves a phone. Requests expire after three minutes; phone trust
+lasts at most 24 hours and ends on gateway restart. The browser never receives a
+relay token, private key or decrypted grant. Native requests retain normal TLS
+verification, reject redirects and send no Origin/cookies; the optional tunnel
+interstitial-skip header is informational, not authentication.
+
+Mode metadata, protected local RSA key, issued public certificates, GUI config and
+logs live under `profiles\NAME\kettlebridge\`; legacy profiles/certificates are not
+overwritten. Only nonsecret broker/target/tool metadata is saved in its profile.
+The relay token stays in connector memory and reaches the CLI only through UTF-8
+stdin (`--access-token -`); CLI diagnostics are allowlisted before disk. Certificate
+CN is the registered **host username**, with client-auth-only EKU, `CA=false`, and
+at most 24 hours/actual token/CA lifetime. Server `expected_cn` stays `localhost`.
+Valid credentials are reused in memory. Expiry requires another phone approval on
+reconnect, retaining the GUI/stable forwarder and remote mux/shells; there is no
+owner-login fallback. Closing the helper loses its in-memory relay token.
+
+Client prerequisites are still PowerShell 7.4+, the pinned WezTerm and signed Dev
+Tunnel CLI: no Node, Python, OpenSSL, Git, QR service or browser CDN. The unmodified
+`qrcode-generator@1.4.4` browser source, MIT license, public provenance and SHA-256
+are in `lib/kettlebridge-qr*`.
+
+Tests: `pwsh -NoProfile -File tests/Kettlebridge.Tests.ps1` runs logic-only checks.
+Add `-OsContracts` for task-owned crypto/ACL/loopback/fake-CLI/stdin contracts, and
+`-WeztermDirectory <isolated-pinned-tools>` for headless CSR-leaf mTLS contracts
+(no GUI, account or real tunnel). Two-machine/actual-phone acceptance is a separate
+opt-in gate; isolated tests do not establish that live end-to-end result.
+
+In **legacy mode**, both machines must already be logged into Dev Tunnel with the **same account**.
 Setup never initiates interactive authentication. If needed, explicitly run
 `devtunnel user login` on each machine and rerun setup. If the CLI was downloaded
 privately, the error gives its executable path. Follow your organization's

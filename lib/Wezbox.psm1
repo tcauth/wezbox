@@ -403,12 +403,19 @@ function Get-WezboxForwardedPort {
 }
 
 function Start-WezboxClientTunnel {
-    param($Profile, [string]$Directory)
-    Assert-WezboxTunnelLogin $Profile.devtunnel
+    param($Profile, [string]$Directory, $Session)
     $stdout = "$Directory\connect.stdout.log"
     $stderr = "$Directory\connect.stderr.log"
-    $client = Start-Process $Profile.devtunnel -ArgumentList @('connect', $Profile.tunnelId) `
-        -NoNewWindow -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+    if ($Session) {
+        $credential = & $Session.credentialProvider $Session
+        $client = [WezboxKettlebridge]::Connect($Profile.devtunnel, $Profile.tunnelId, $credential.token, $stdout, $stderr)
+        $credential = $null
+    }
+    else {
+        Assert-WezboxTunnelLogin $Profile.devtunnel
+        $client = Start-Process $Profile.devtunnel -ArgumentList @('connect', $Profile.tunnelId) `
+            -NoNewWindow -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+    }
     try {
         if ('WezboxProcessJob' -as [type]) { [WezboxProcessJob]::Include($client) }
         for ($attempt = 0; $attempt -lt 120; $attempt++) {
@@ -434,10 +441,14 @@ function Install-WezboxRuntime {
         [IO.Directory]::CreateDirectory((Join-Path $InstallRoot $directory)) | Out-Null
     }
     foreach ($file in @('Wezbox.psm1', 'Bootstrap.ps1', 'Invoke-Wezbox.ps1', 'ProcessJob.cs',
-            'Connection.cs', 'ClientEvents.cs', 'RetainedClient.lua')) {
+            'Connection.cs', 'ClientEvents.cs', 'RetainedClient.lua', 'Kettlebridge.psm1', 'KettlebridgeLocal.cs',
+            'kettlebridge.html', 'kettlebridge-app.js', 'kettlebridge-qr-1.4.4.js', 'kettlebridge-qr.LICENSE')) {
         if ([IO.Path]::GetFullPath("$SourceRoot\lib\$file") -ne [IO.Path]::GetFullPath("$InstallRoot\lib\$file")) {
             Copy-Item "$SourceRoot\lib\$file" "$InstallRoot\lib\$file" -Force
         }
+    }
+    if ([IO.Path]::GetFullPath("$SourceRoot\dependencies.json") -ne [IO.Path]::GetFullPath("$InstallRoot\dependencies.json")) {
+        Copy-Item "$SourceRoot\dependencies.json" "$InstallRoot\dependencies.json" -Force
     }
     Write-WezboxText "$InstallRoot\bin\wezbox.cmd" "@`"$PowerShell`" -NoLogo -NoProfile -ExecutionPolicy Bypass -File `"$InstallRoot\lib\Invoke-Wezbox.ps1`" %*`r`n"
     $bin = Join-Path $InstallRoot 'bin'
