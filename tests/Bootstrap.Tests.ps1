@@ -68,6 +68,7 @@
 `$ErrorActionPreference = 'Stop'
 function Get-Command { return @{ Source = '$shell' } }
 & '$source\setup-devbox.ps1' -Name 'invalid name' -InstallRoot '$scratch\bootstrap host'
+exit `$LASTEXITCODE
 "@)
     $bootstrapRejectedName = $false
     $bootstrapFailure = 'Setup unexpectedly succeeded.'
@@ -106,6 +107,7 @@ Write-Output 'laptop-bootstrap-ok'
 `$ErrorActionPreference = 'Stop'
 function Get-Command { return @{ Source = '$shell' } }
 & '$source\setup-laptop.ps1' -Kettlebridge -Name 'invalid name' -InstallRoot '$scratch\bootstrap invalid laptop'
+exit `$LASTEXITCODE
 "@)
     $laptopRejectedName = $false
     try {
