@@ -70,11 +70,12 @@ function Get-Command { return @{ Source = '$shell' } }
 & '$source\setup-devbox.ps1' -Name 'invalid name' -InstallRoot '$scratch\bootstrap host'
 "@)
     $bootstrapRejectedName = $false
+    $bootstrapFailure = 'Setup unexpectedly succeeded.'
     try {
         Invoke-WezboxNative $windowsPowerShell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $hostProbe) | Out-Null
     }
-    catch { $bootstrapRejectedName = $_.Exception.Message.Contains($expectedBootstrapError) }
-    Assert $bootstrapRejectedName 'Windows PowerShell host bootstrap respects native architecture and name validation'
+    catch { $bootstrapFailure = $_.Exception.Message; $bootstrapRejectedName = $bootstrapFailure.Contains($expectedBootstrapError) }
+    Assert $bootstrapRejectedName "Windows PowerShell host bootstrap respects native architecture and name validation: $bootstrapFailure"
 
     $laptopProbe = "$scratch\bootstrap-laptop.ps1"
     [IO.File]::WriteAllText($laptopProbe, @"
