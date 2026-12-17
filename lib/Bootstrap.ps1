@@ -109,5 +109,8 @@ function Enter-WezboxPowerShell {
         else { $arguments += @("-$key", [string]$Parameters[$key]) }
     }
     & $executable @arguments
-    exit $LASTEXITCODE
+    # The version probe may leave a function-local LASTEXITCODE=0 in Windows
+    # PowerShell. Use this invocation's success flag, not that stale probe value.
+    if (-not $?) { exit 1 }
+    exit 0
 }

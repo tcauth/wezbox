@@ -100,4 +100,17 @@ Write-Output 'laptop-bootstrap-ok'
     }
     catch { $laptopRejectedName = $_.Exception.Message.Contains('Use a name starting') }
     Assert $laptopRejectedName 'Kettlebridge laptop entry point accepts native platform and reaches name validation'
+
+    $invalidLaptopProbe = "$scratch\bootstrap-invalid-laptop.ps1"
+    [IO.File]::WriteAllText($invalidLaptopProbe, @"
+`$ErrorActionPreference = 'Stop'
+function Get-Command { return @{ Source = '$shell' } }
+& '$source\setup-laptop.ps1' -Kettlebridge -Name 'invalid name' -InstallRoot '$scratch\bootstrap invalid laptop'
+"@)
+    $laptopRejectedName = $false
+    try {
+        Invoke-WezboxNative $windowsPowerShell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $invalidLaptopProbe) | Out-Null
+    }
+    catch { $laptopRejectedName = $_.Exception.Message.Contains('Use a name starting') }
+    Assert $laptopRejectedName 'Real PS5.1 handoff propagates setup failure instead of the successful version-probe exit code'
 }
