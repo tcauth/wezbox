@@ -7,6 +7,12 @@ param(
     [string]$PipeName,
     [switch]$Kettlebridge,
     [string]$Broker,
+    [Parameter(DontShow)][switch]$MacWorker,
+    [Parameter(DontShow)][int]$LauncherPid,
+    [Parameter(DontShow)][long]$LauncherStarted,
+    [Parameter(DontShow)][string]$MacEndpointRoot,
+    [Parameter(DontShow)][int]$OwnerPid,
+    [Parameter(DontShow)][long]$OwnerStarted,
     [Parameter(ValueFromRemainingArguments)][string[]]$ExtraArguments
 )
 
@@ -32,12 +38,64 @@ for ($i = 0; $i -lt $flags.Count; $i++) {
 }
 if ($Broker -and -not $Kettlebridge) { throw '--broker requires --kettlebridge.' }
 if ($Kettlebridge -and $Mode -ne 'Connect') { throw 'Kettlebridge is a client connection mode.' }
+if ($Mode -in @('Mux', 'Health')) { Assert-WezboxPlatformCapability Host }
+elseif ($Mode -ne 'Connect' -or $Name -ne 'list') { Assert-WezboxPlatformCapability LaptopConnect }
+$platform = Get-WezboxPlatform
+if ($MacWorker -and (-not $platform.isMacOS -or $Mode -ne 'Connect' -or $Name -in @('list', 'stop'))) {
+    throw 'Invalid Mac worker invocation.'
+}
+if ($platform.isMacOS -and $Mode -eq 'Connect' -and $Name -ne 'list') {
+    if (-not $Kettlebridge) { throw 'The experimental macOS client requires --kettlebridge.' }
+    if ($Name -ne 'stop') {
+        Assert-WezboxName $Name
+        if (-not ('WezboxProcessJob' -as [type])) { Add-Type -Path "$PSScriptRoot/ProcessJob.cs" }
+        $shell = (Get-Process -Id $PID).Path
+        if (-not $MacWorker) {
+            $endpointRoot = '/tmp/wezbox-' + [guid]::NewGuid().ToString('N')
+            $launcherIdentity = (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks
+            $info = [Diagnostics.ProcessStartInfo]::new($shell)
+            $info.UseShellExecute = $false
+            $arguments = @('-NoLogo', '-NoProfile', '-File', $PSCommandPath, '-Name', $Name,
+                '-Kettlebridge', '-MacWorker', '-LauncherPid', [string]$PID,
+                '-LauncherStarted', [string]$launcherIdentity, '-MacEndpointRoot', $endpointRoot)
+            if ($Broker) { $arguments += @('-Broker', $Broker) }
+            foreach ($argument in $arguments) { $info.ArgumentList.Add($argument) }
+            $worker = $null
+            $workerStarted = 0L
+            try {
+                $worker = [Diagnostics.Process]::Start($info)
+                $workerStarted = $worker.StartTime.ToUniversalTime().Ticks
+                # Bounded waits let PowerShell unwind Ctrl+C and run the stop path.
+                while (-not $worker.WaitForExit(250)) { }
+                if ($worker.ExitCode -ne 0) { throw "The Mac connector exited with code $($worker.ExitCode)." }
+            }
+            finally {
+                if ($worker) {
+                    if (-not $worker.HasExited) {
+                        try { [WezboxProcessJob]::RequestMacStop($endpointRoot, $worker.Id, $workerStarted) | Out-Null } catch { }
+                        if (-not $worker.WaitForExit(5000) -and [WezboxProcessJob]::IsSameProcess($worker.Id, $workerStarted)) {
+                            $worker.Kill()
+                            $worker.WaitForExit(5000) | Out-Null
+                        }
+                    }
+                    $worker.Dispose()
+                }
+            }
+            return
+        }
+        [WezboxProcessJob]::AttachMac($shell, "$PSScriptRoot/MacWatchdog.ps1", $LauncherPid, $LauncherStarted, $MacEndpointRoot)
+    }
+}
 $profile = $null
 $stop = $false
 if ($Mode -eq 'Connect') {
     if ($Name -eq 'list') {
-        Get-ChildItem "$root\profiles" -Filter profile.json -Recurse |
-            Where-Object { ($_.FullName -like "$root\profiles\*\kettlebridge\profile.json") -eq [bool]$Kettlebridge } |
+        $profiles = Join-Path $root 'profiles'
+        Get-ChildItem -LiteralPath $profiles -Filter profile.json -Recurse |
+            Where-Object {
+                $relative = [IO.Path]::GetRelativePath($profiles, $_.FullName).Replace('\', '/')
+                ($relative -like '*/kettlebridge/profile.json') -eq [bool]$Kettlebridge
+            } |
             ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json } |
             Select-Object name, role, tunnelId
         return
@@ -46,10 +104,16 @@ if ($Mode -eq 'Connect') {
     if ($stop) { $Name = $Connection }
     Assert-WezboxName $Name
     if ($Kettlebridge) {
-        Import-Module "$PSScriptRoot\Kettlebridge.psm1" -DisableNameChecking
-        $modeProfile = Get-WezboxKettlebridgeProfile $root $Name $Broker
-        $profile = $modeProfile.profile
-        $ProfilePath = $modeProfile.path
+        if ($platform.isMacOS -and $stop) {
+            $ProfilePath = Join-Path $root "profiles/$Name/kettlebridge/profile.json"
+            if (-not (Test-Path -LiteralPath $ProfilePath)) { return }
+        }
+        else {
+            Import-Module "$PSScriptRoot/Kettlebridge.psm1" -DisableNameChecking
+            $modeProfile = Get-WezboxKettlebridgeProfile $root $Name $Broker
+            $profile = $modeProfile.profile
+            $ProfilePath = $modeProfile.path
+        }
     }
     else { $ProfilePath = "$root\profiles\$Name\profile.json" }
 }
@@ -62,9 +126,14 @@ if ($Mode -eq 'ConnectionStatus') {
     $guiId = [int]$Matches[1]
     Write-Host "$($profile.name) connection status"
     Write-Host 'This local tab keeps the window open while disconnected. Activate the window to reconnect.'
-    if ($PipeName -notmatch '^wezbox-[a-f0-9]{32}$') { throw 'Invalid local pipe identity.' }
-    Add-Type -Path "$PSScriptRoot\ClientEvents.cs"
-    if ($profile.PSObject.Properties['authMode'] -and $profile.authMode -ceq 'kettlebridge') {
+    Assert-WezboxPipeEndpoint $PipeName $platform
+    Add-Type -Path "$PSScriptRoot/ClientEvents.cs"
+    if ($platform.isMacOS) {
+        if (-not $profile.PSObject.Properties['authMode'] -or $profile.authMode -cne 'kettlebridge' -or
+            $OwnerPid -le 0 -or $OwnerStarted -le 0) { throw 'The Mac status helper requires its connector identity and Kettlebridge profile.' }
+        [WezboxPipeBridge]::RunOwned($PipeName, $env:WEZTERM_UNIX_SOCKET, 340, $OwnerPid, $OwnerStarted)
+    }
+    elseif ($profile.PSObject.Properties['authMode'] -and $profile.authMode -ceq 'kettlebridge') {
         [WezboxPipeBridge]::Run($PipeName, $env:WEZTERM_UNIX_SOCKET, 340)
     }
     else { [WezboxPipeBridge]::Run($PipeName, $env:WEZTERM_UNIX_SOCKET) }
@@ -115,19 +184,32 @@ if ($Mode -eq 'Health') {
     return
 }
 if ($profile.role -ne 'laptop') { throw 'Run this connection from a laptop profile.' }
-$pidFile = "$directory\connector.json"
+$pidFile = Join-Path $directory 'connector.json'
 if ($stop) {
-    if (-not (Test-Path $pidFile)) { return }
-    $saved = Get-Content $pidFile -Raw | ConvertFrom-Json
+    if (-not (Test-Path -LiteralPath $pidFile)) { return }
+    $saved = Get-Content -LiteralPath $pidFile -Raw | ConvertFrom-Json
     $process = Get-Process -Id $saved.pid -ErrorAction SilentlyContinue
-    if ($process -and $process.StartTime.ToUniversalTime().Ticks -eq $saved.started) {
-        Stop-Process -Id $saved.pid
+    try {
+        if ($process -and $process.StartTime.ToUniversalTime().Ticks -eq $saved.started) {
+            if ($platform.isMacOS) {
+                if (-not $saved.PSObject.Properties['endpointRoot']) { throw 'Missing Mac supervisor endpoint.' }
+                if (-not ('WezboxProcessJob' -as [type])) { Add-Type -Path "$PSScriptRoot/ProcessJob.cs" }
+                if (-not [WezboxProcessJob]::RequestMacStop($saved.endpointRoot, $saved.pid, $saved.started)) {
+                    throw 'The Mac supervisor did not acknowledge stop; no persisted process group was signalled.'
+                }
+                if (-not $process.WaitForExit(10000)) { throw 'The Mac supervisor acknowledged stop but the connector has not exited.' }
+            }
+            else { Stop-Process -Id $saved.pid }
+        }
     }
+    finally { if ($process) { $process.Dispose() } }
     return
 }
 if (-not $Kettlebridge) { Assert-WezboxTunnelLogin $profile.devtunnel }
 $modeName = if ($Kettlebridge) { "$Name-kettlebridge" } else { $Name }
-$mutex = [Threading.Mutex]::new($false, "Local\$(Get-WezboxTaskPrefix $root $modeName)-Connect")
+$mutexName = "$(Get-WezboxTaskPrefix $root $modeName)-Connect"
+if ($platform.isWindows) { $mutexName = "Local\$mutexName" }
+$mutex = [Threading.Mutex]::new($false, $mutexName)
 $session = $null
 $locked = $false
 $client = $null
@@ -137,18 +219,23 @@ $events = $null
 try {
     try { $locked = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
     if (-not $locked) { throw "Connection '$Name' is already running. Use 'wezbox stop $Name' before reconnecting." }
-    Add-Type -Path "$PSScriptRoot\ProcessJob.cs"
-    Add-Type -Path "$PSScriptRoot\Connection.cs"
-    Add-Type -Path "$PSScriptRoot\ClientEvents.cs"
-    [WezboxProcessJob]::Attach()
-    $PipeName = 'wezbox-' + [guid]::NewGuid().ToString('N')
-    $events = if ($Kettlebridge) { [WezboxClientEvents]::new($PipeName, 330) } else { [WezboxClientEvents]::new($PipeName) }
-    Save-WezboxJson $pidFile @{ pid = $PID; started = (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks }
+    if (-not ('WezboxProcessJob' -as [type])) { Add-Type -Path "$PSScriptRoot/ProcessJob.cs" }
+    Add-Type -Path "$PSScriptRoot/Connection.cs"
+    Add-Type -Path "$PSScriptRoot/ClientEvents.cs"
+    if ($platform.isWindows) { [WezboxProcessJob]::Attach() }
+    $PipeName = if ($platform.isMacOS) { Join-Path ([WezboxProcessJob]::MacEndpointRoot) 'bridge' }
+        else { 'wezbox-' + [guid]::NewGuid().ToString('N') }
+    $responseSeconds = if ($Kettlebridge) { 330 } else { 75 }
+    $events = [WezboxClientEvents]::new($PipeName, $responseSeconds, $platform.isMacOS)
+    $connectorStarted = (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks
+    $savedIdentity = @{ pid = $PID; started = $connectorStarted }
+    if ($platform.isMacOS) { $savedIdentity.endpointRoot = [WezboxProcessJob]::MacEndpointRoot }
+    Save-WezboxJson $pidFile $savedIdentity
     if ($Kettlebridge) { $session = New-WezboxKettlebridgeSession $profile $directory $ProfilePath }
     $tunnel = Start-WezboxClientTunnel $profile $directory -Session $session
     $client = $tunnel.process
     $forwarder = [WezboxConnection]::new($tunnel.port)
-    $presenceFile = "$directory\presence.json"
+    $presenceFile = Join-Path $directory 'presence.json'
     Save-WezboxJson $presenceFile @{}
     # WezTerm 20240203 watches the config's entire parent directory. Keeping
     # logs/IPC beside it reloads Lua on every heartbeat/tunnel log write.
@@ -156,15 +243,17 @@ try {
     [IO.Directory]::CreateDirectory($configDirectory) | Out-Null
     $profile.config = Join-Path $configDirectory 'wezterm.lua'
     Save-WezboxJson $ProfilePath $profile
-    Write-WezboxClientConfig $profile.config "$directory\certs" $Name $forwarder.Port `
-        -PowerShell $profile.pwsh -ProfilePath $ProfilePath -PipeName $PipeName
+    Write-WezboxClientConfig $profile.config (Join-Path $directory 'certs') $Name $forwarder.Port `
+        -PowerShell $profile.pwsh -ProfilePath $ProfilePath -PipeName $PipeName -OwnerPid $PID -OwnerStarted $connectorStarted
     Write-Host "Opening $Name. Keep this helper running; Ctrl+C disconnects without stopping the remote shell."
-    $info = [Diagnostics.ProcessStartInfo]::new("$($profile.weztermDirectory)\wezterm-gui.exe")
+    $guiExecutable = Join-Path $profile.weztermDirectory $(if ($platform.isMacOS) { 'wezterm-gui' } else { 'wezterm-gui.exe' })
+    $info = [Diagnostics.ProcessStartInfo]::new($guiExecutable)
     $info.UseShellExecute = $false
     foreach ($argument in @('--config-file', $profile.config, 'start', '--always-new-process',
             '--no-auto-connect', '--class', "wezbox-$modeName")) { $info.ArgumentList.Add($argument) }
     $gui = [Diagnostics.Process]::Start($info)
     [WezboxProcessJob]::Include($gui)
+    $guiStarted = $gui.StartTime.ToUniversalTime().Ticks
     $events.ObserveGui($gui)
     $events.ObserveTunnel($client)
     $lastRequest = 0
@@ -178,8 +267,13 @@ try {
                 try {
                     $valid = $status -and $status.StartTime.ToUniversalTime().Ticks -eq $request.Started -and
                         [IO.Path]::GetFileName($request.Socket) -eq "gui-sock-$($gui.Id)"
+                    if ($valid -and $platform.isMacOS) {
+                        $valid = $request.PeerPid -eq $request.ClientPid -and
+                            [WezboxConnection]::IsGuiBridge($gui.Id, $guiStarted, $status.Id, $request.Started, $request.Socket)
+                        if ($valid) { $valid = $events.BindBridge($request) }
+                    }
                     if ($valid) {
-                        [WezboxProcessJob]::Include($status)
+                        if ($platform.isWindows) { [WezboxProcessJob]::Include($status) }
                         Save-WezboxJson $presenceFile @{
                             socket = $request.Socket; pid = $status.Id; started = $request.Started
                         }
@@ -207,7 +301,7 @@ try {
                 else {
                     try {
                         $port = if ($client -and -not $client.HasExited) {
-                            Get-WezboxForwardedPort (Read-WezboxSharedText "$directory\connect.stdout.log") $profile.port
+                            Get-WezboxForwardedPort (Read-WezboxSharedText (Join-Path $directory 'connect.stdout.log')) $profile.port
                         } else { 0 }
                         # Expiry limits new connections, not an already-established TLS
                         # session. The provider reapproves when transport recovery really

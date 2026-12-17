@@ -1,15 +1,26 @@
+. "$PSScriptRoot/Platform.ps1"
+
 function Initialize-WezboxRoot {
     param([string]$InstallRoot)
-    $path = [IO.Path]::GetFullPath($InstallRoot).TrimEnd('\')
-    $protected = @([IO.Path]::GetPathRoot($path).TrimEnd('\'), $HOME,
+    $path = [IO.Path]::GetFullPath($InstallRoot)
+    $separators = [char[]]@([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
+    $protected = @([IO.Path]::GetPathRoot($path), $HOME,
         $env:USERPROFILE, $env:LOCALAPPDATA, $env:APPDATA, $env:ProgramFiles)
-    if ($path -in $protected) { throw 'Choose a dedicated Wezbox installation directory, not a home or system directory.' }
+    if ((Get-WezboxPlatform).isMacOS) {
+        $protected += @('/System', '/Library', '/Applications', '/usr', '/bin', '/sbin', '/private',
+            "$HOME/Library", "$HOME/Library/Application Support")
+    }
+    $protected = @($protected | Where-Object { $_ } | ForEach-Object {
+        [IO.Path]::GetFullPath($_).TrimEnd($separators)
+    })
+    if ($path.TrimEnd($separators) -in $protected) {
+        throw 'Choose a dedicated Wezbox installation directory, not a home or system directory.'
+    }
     $marker = Join-Path $path 'wezbox-install.json'
-    if (Test-Path $path) {
-        if ((Get-Item $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            throw 'The installation directory must not be a reparse point.'
-        }
-        if (Test-Path $marker) {
+    Assert-WezboxNotLink $path
+    Assert-WezboxNotLink $marker
+    if (Test-Path -LiteralPath $path) {
+        if (Test-Path -LiteralPath $marker) {
             if ((Get-Content $marker -Raw | ConvertFrom-Json).product -cne 'Wezbox') {
                 throw 'The installation directory has an invalid Wezbox marker.'
             }
@@ -18,9 +29,10 @@ function Initialize-WezboxRoot {
             throw 'Refusing to modify a nonempty directory that is not a Wezbox installation.'
         }
     }
-    [IO.Directory]::CreateDirectory($path) | Out-Null
-    if (-not (Test-Path $marker)) {
-        [IO.File]::WriteAllText($marker, '{"product":"Wezbox","schema":1}')
+    if ((Get-WezboxPlatform).isMacOS) { Protect-WezboxPlatformDirectory $path }
+    else { [IO.Directory]::CreateDirectory($path) | Out-Null }
+    if (-not (Test-Path -LiteralPath $marker)) {
+        Write-WezboxPlatformText $marker '{"product":"Wezbox","schema":1}'
     }
 }
 
@@ -45,7 +57,11 @@ function Assert-WezboxPlatform {
         [PlatformID]$Platform = [Environment]::OSVersion.Platform,
         [string]$Architecture
     )
-    if ($Platform -ne 'Win32NT') { throw 'Wezbox requires Windows.' }
+    if ($Platform -ne 'Win32NT') {
+        $native = Get-WezboxPlatform
+        if ($Role -eq 'Laptop' -and $native.isMacOS) { return }
+        throw 'Wezbox requires Windows for DevBox hosts.'
+    }
     if (-not $Architecture) { $Architecture = Get-WezboxOSArchitecture }
     if ($Architecture -eq 'X64' -or ($Role -eq 'Laptop' -and $Architecture -eq 'Arm64')) { return }
     throw 'Wezbox supports Windows x64 only for DevBox hosts; laptops also support Windows ARM64 using x64 WezTerm under Windows emulation.'
@@ -95,6 +111,9 @@ function Enter-WezboxPowerShell {
         [ValidateSet('DevBox', 'Laptop')][string]$Role = 'DevBox'
     )
     Assert-WezboxPlatform -Role $Role
+    if ((Get-WezboxPlatform).isMacOS -and $PSVersionTable.PSVersion -lt [version]'7.4') {
+        throw 'Install PowerShell 7.4 or later on macOS, then rerun setup with pwsh.'
+    }
     Initialize-WezboxRoot $InstallRoot
     if ($PSVersionTable.PSVersion -ge [version]'7.4') { return }
     if ($Parameters.Keys -contains 'PairingPassword') {

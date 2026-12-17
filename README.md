@@ -184,6 +184,65 @@ Setup never initiates interactive authentication. If needed, explicitly run
 privately, the error gives its executable path. Follow your organization's
 authentication policy; device-code login is not required.
 
+### Experimental macOS laptop client
+
+The source checkout supports Kettlebridge-approved connections from Intel and
+Apple Silicon Macs to the existing Windows DevBox. The Windows host and broker
+protocol are unchanged. Mac legacy pairing and DevBox hosting are not supported.
+This is experimental source functionality, not a claim that real Mac/phone/GUI
+acceptance has passed. The pinned `v0.1.0` bootstrap does not include it.
+
+Install PowerShell 7.4+, the trusted macOS WezTerm
+**20240203-110809-5046fc22** app, and Microsoft's Dev Tunnel CLI first. Put WezTerm
+in `/Applications/WezTerm.app` or `~/Applications/WezTerm.app`, or expose its
+`wezterm` and `wezterm-gui` binaries on PATH. Expose `devtunnel` on PATH too. Setup
+checks the exact CLI/GUI WezTerm versions; it does not download, checksum-verify,
+replace or update these user-installed Mac applications.
+
+From this source checkout, substitute your existing target and trusted broker:
+
+```sh
+pwsh -NoProfile -File ./setup-laptop.ps1 -Kettlebridge -Name Work -Broker https://TRUSTED-BROKER -NoConnect
+export PATH="$HOME/Library/Application Support/Wezbox/bin:$PATH"
+wezbox list --kettlebridge
+wezbox Work --kettlebridge
+```
+
+Approve on the already trusted phone and compare the code. `-NoConnect` is
+optional: omit it to connect immediately after setup. To disconnect without
+stopping the remote shells, close the connector or run:
+
+```sh
+wezbox stop Work --kettlebridge
+```
+
+The default local root is `~/Library/Application Support/Wezbox`; `-InstallRoot`
+overrides it. Private directories use mode `0700` and generated private text/JSON
+files use `0600`. Setup creates an owner-executable POSIX launcher and prints a
+PATH instruction; it never edits shell startup files. With `-NoConnect`, setup
+creates only runtime/nonsecret metadata: no approval, login, keys, certificates,
+tunnel or broker request.
+
+Mac connections use a dedicated worker session and a reciprocal guardian before
+starting tools. A short private `/tmp/wezbox-<random>/` directory contains
+current-user-only control sockets, independently of long macOS TMPDIR paths.
+The Connection-pane helper monitors its owner separately because PTYs create a
+new session. Native pipe peer PID, process creation identity, actual GUI parent
+and GUI socket peer checks bind the bridge; native AppKit foreground checks
+supplement the retained Lua window-focus guards. No Accessibility/AppleEvent
+permission or permissive foreground/IPC fallback is requested.
+
+This supervision covers the expected pinned GUI/tunnel topology and separately
+monitored status helper. It is **not kernel-enforced Job Object containment**:
+simultaneously killing both supervisors, or an unexpected persistent descendant
+that deliberately detaches into an unmonitored session, is outside that guarantee.
+Cleanup is nonrecursive and limited to the owned sockets/empty runtime directory;
+a crash before guardian readiness can leave an empty private directory.
+
+See [the MacBook test checklist](docs/macos-testing.md) for isolated contracts,
+real GUI/phone acceptance and safe diagnostics. CI runs native Mac contracts
+without a real broker or phone; fixture success is not end-to-end acceptance.
+
 ### Noninteractive options
 
 Use PowerShell 7.4+ when supplying a SecureString password programmatically:

@@ -13,3 +13,29 @@ jobs:
       - name: Test scripts
         shell: pwsh
         run: .\tests\Run-Tests.ps1
+      - name: Test client platform and peer contracts
+        shell: pwsh
+        run: |
+          ./tests/Platform.Tests.ps1
+          ./tests/Peer.Tests.ps1
+          ./tests/NativeIdentity.Tests.ps1
+          ./tests/MacProcess.Tests.ps1 -CompilationOnly
+      - name: Test Kettlebridge OS contracts
+        shell: pwsh
+        run: ./tests/Kettlebridge.Tests.ps1 -OsContracts
+  macos-client:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15-intel, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test isolated Mac client contracts
+        shell: pwsh
+        run: |
+          ./tests/Platform.Tests.ps1
+          ./tests/Peer.Tests.ps1
+          ./tests/NativeIdentity.Tests.ps1
+          ./tests/MacProcess.Tests.ps1
