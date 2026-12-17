@@ -1,0 +1,2 @@
+# Keep the vendored, hash-pinned browser source byte-identical on Windows.
+lib/kettlebridge-qr-1.4.4.js text eol=lf

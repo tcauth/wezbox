@@ -165,6 +165,10 @@ public static class WezboxKettlebridge
             throw new InvalidDataException("Expected exactly one public certificate.");
         return X509Certificate2.CreateFromPem(pem);
     }
+    static IOException RequestFailure(string code)
+    {
+        var error = new IOException("Kettlebridge request failed."); error.Data["KettlebridgeCode"] = code; return error;
+    }
     public static string Post(string origin, string route, string json)
     {
         if (Origin(origin) != origin || !new[] { "requests", "poll", "cancel", "ack" }.Contains(route)) throw new InvalidDataException("Invalid broker destination.");
@@ -176,26 +180,36 @@ public static class WezboxKettlebridge
             // Informational interstitial bypass only; this is not authentication.
             request.Headers.Add("X-Tunnel-Skip-AntiPhishing-Page", "1");
             request.Content = new StringContent(json, Utf8, "application/json");
+            string code = "network";
             try
             {
                 using (var response = client.Send(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token))
                 {
-                    if (!response.IsSuccessStatusCode || response.Content.Headers.ContentType?.MediaType != "application/json")
-                        throw new IOException();
+                    if (!response.IsSuccessStatusCode) { code = "http-" + ((int)response.StatusCode).ToString(System.Globalization.CultureInfo.InvariantCulture); throw new IOException(); }
+                    if (response.Content.Headers.ContentType?.MediaType != "application/json") { code = "response-type"; throw new IOException(); }
                     using (var stream = response.Content.ReadAsStream())
                     using (var output = new MemoryStream())
                     {
                         byte[] buffer = new byte[4096]; int count;
                         while ((count = stream.ReadAsync(buffer.AsMemory(), timeout.Token).AsTask().GetAwaiter().GetResult()) > 0)
                         {
-                            if (output.Length + count > 65536) throw new IOException();
+                            if (output.Length + count > 65536) { code = "response-size"; throw new IOException(); }
                             output.Write(buffer, 0, count);
                         }
+                        code = "response-json";
                         string text = Utf8.GetString(output.ToArray()); Json(text); return text;
                     }
                 }
             }
-            catch { throw new IOException("Kettlebridge request failed; TLS, broker availability or response policy rejected it."); }
+            catch (HttpRequestException error)
+            {
+                for (Exception cause = error; cause != null; cause = cause.InnerException)
+                    if (cause is System.Security.Authentication.AuthenticationException) { code = "tls"; break; }
+                    else if (cause is OperationCanceledException) code = "timeout";
+                throw RequestFailure(code);
+            }
+            catch (OperationCanceledException) { throw RequestFailure("timeout"); }
+            catch { throw RequestFailure(code); }
         }
     }
     public static Process Connect(string executable, string tunnel, string token, string stdout, string stderr)

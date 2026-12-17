@@ -209,9 +209,10 @@ try {
                         $port = if ($client -and -not $client.HasExited) {
                             Get-WezboxForwardedPort (Read-WezboxSharedText "$directory\connect.stdout.log") $profile.port
                         } else { 0 }
-                        $expired = $session -and $session.grant -and
-                            [WezboxKettlebridge]::Deadline($session.grant.expiresAt) -le [DateTimeOffset]::UtcNow.AddSeconds(5)
-                        $restarted = $request.restart -or $expired -or -not $port -or -not (Test-WezboxPort $port)
+                        # Expiry limits new connections, not an already-established TLS
+                        # session. The provider reapproves when transport recovery really
+                        # needs a new tunnel; ordinary focus must not tear down live shells.
+                        $restarted = $request.restart -or -not $port -or -not (Test-WezboxPort $port)
                         if ($restarted) {
                             if ($client) {
                                 $events.ObserveTunnel($null)

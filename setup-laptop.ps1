@@ -11,7 +11,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\lib\Bootstrap.ps1"
-Enter-WezboxPowerShell -Script $PSCommandPath -Parameters $PSBoundParameters -InstallRoot $InstallRoot
+Enter-WezboxPowerShell -Script $PSCommandPath -Parameters $PSBoundParameters -InstallRoot $InstallRoot -Role Laptop
 Import-Module "$PSScriptRoot\lib\Wezbox.psm1" -Force -DisableNameChecking
 if ($Kettlebridge) {
     Import-Module "$PSScriptRoot\lib\Kettlebridge.psm1" -Force -DisableNameChecking

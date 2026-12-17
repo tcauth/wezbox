@@ -9,8 +9,10 @@ Laptop WezTerm -- mutual TLS over Dev Tunnel --> headless WezTerm mux --> PowerS
 
 ## Install
 
-Preview release: Windows x64 on both machines. Run the appropriate command
-in PowerShell as your normal user, not an administrator.
+The pinned `v0.1.0` preview supports Windows x64 on both machines. The current
+source also supports Windows ARM64 **laptops**, using the same pinned x64 WezTerm
+under Windows x64 emulation (not an ARM64-native WezTerm build). DevBox hosts remain
+Windows x64 only. Run setup in PowerShell as your normal user, not an administrator.
 
 The retained-window/reconnection update is currently on `main`. To install it,
 use a source checkout of `main` and run `setup-laptop.ps1`; the pinned `v0.1.0`
@@ -30,9 +32,17 @@ bootstrap commands below still install the original preview.
 
 Review downloaded scripts before running them if required by your policy.
 
-Windows 10/11 x64 on both machines. Run as your normal user, not an administrator.
-The scripts bootstrap portable PowerShell 7 if necessary, install a pinned
-WezTerm build, and download Microsoft's signed Dev Tunnel CLI if it is missing.
+For ARM64 laptop support, run `setup-laptop.ps1` from the current source checkout,
+not the pinned release bootstrap above. The laptop must support Windows x64
+emulation. Both legacy pairing and `-Kettlebridge` laptop setup use this platform
+support; ARM64 DevBox/host setup is not supported.
+
+Windows PowerShell 5.1 setup first reuses an installed `pwsh.exe` 7.4+ on PATH
+(including native ARM64 PowerShell). Otherwise it uses the pinned portable x64
+PowerShell bootstrap, verifying the download checksum and checking that the
+executable runs PowerShell 7.4+ before relaunching setup. On ARM64, that portable
+fallback also relies on Windows x64 emulation. Setup installs the pinned x64
+WezTerm build and downloads Microsoft's signed x64 Dev Tunnel CLI if it is missing.
 No Python, OpenSSL, or Git is required by the installers.
 
 The bootstrap downloads the pinned `v0.1.0` source and starts the appropriate
@@ -102,11 +112,34 @@ source installation can opt into a separate native client, including on a fresh
 machine without a `.wezbox` pairing archive or a client-side owner login:
 
 ```powershell
+# Run from a complete updated source checkout on the new laptop.
+# Installs tools + the normal wezbox command; no pairing archive or owner login.
 .\setup-laptop.ps1 -Kettlebridge -Name Jarvis -Broker https://TRUSTED-BROKER -NoConnect
-wezbox Jarvis --kettlebridge --broker https://TRUSTED-BROKER
+
+# In a new terminal (the broker origin is already saved):
 wezbox Jarvis --kettlebridge
+wezbox list --kettlebridge
 wezbox stop Jarvis --kettlebridge
 ```
+
+Scan the local browser QR with the already-enrolled phone, compare target/code,
+and explicitly approve. Wezbox then opens the normal WezTerm GUI on the existing
+remote mux and shells. Kettlebridge authorizes the connection; terminal data goes
+directly through the private Dev Tunnel with end-to-end WezTerm mutual TLS.
+
+For another registered target, the same installed tools are reused without a
+legacy profile or another installer run:
+
+```powershell
+wezbox OtherBox --kettlebridge --broker https://TRUSTED-OTHER-BROKER
+```
+
+`install.ps1 -Role Laptop -Kettlebridge -Name Jarvis -Broker https://TRUSTED-BROKER -NoConnect`
+from a complete checkout uses its co-located setup script, not the old release.
+A standalone downloaded bootstrap must select an explicit reviewed `-Ref` that
+contains Kettlebridge support. The default pinned `v0.1.0` download does **not**
+support Kettlebridge; it is never silently selected for this mode. `-Repository`
+and/or `-Ref` explicitly select downloaded source instead of local setup.
 
 The broker must already register that target and the phone must already have a
 host-enrolled Kettlebridge session. The alias does not discover a broker globally:
@@ -130,7 +163,9 @@ CN is the registered **host username**, with client-auth-only EKU, `CA=false`, a
 at most 24 hours/actual token/CA lifetime. Server `expected_cn` stays `localhost`.
 Valid credentials are reused in memory. Expiry requires another phone approval on
 reconnect, retaining the GUI/stable forwarder and remote mux/shells; there is no
-owner-login fallback. Closing the helper loses its in-memory relay token.
+owner-login fallback. A healthy established connection is not torn down just because
+its grant expires or its window gains focus. Closing the helper loses its in-memory
+relay token.
 
 Client prerequisites are still PowerShell 7.4+, the pinned WezTerm and signed Dev
 Tunnel CLI: no Node, Python, OpenSSL, Git, QR service or browser CDN. The unmodified
@@ -230,3 +265,11 @@ The optional `tests\Reconnect.Tests.ps1` exercises a real isolated GUI and TLS
 mux, retains its window beyond the 60-second client timeout, then checks recovery
 after a foreground-state transition. It controls the foreground adapter because
 Windows can deny synthetic activation; it never uses your real tunnels.
+Add `-Kettlebridge` to exercise the real native token-stdin/forwarder/GUI/mTLS path
+while the fake CLI is explicitly logged out. That isolated mode substitutes only
+the approval/service boundary and verifies healthy-session expiry preservation,
+exactly one expired-credential reapproval on actual reconnect, sanitized diagnostics
+and remote-shell preservation. It is not physical-phone or live-service acceptance.
+
+See [the laptop verification record](docs/kettlebridge-laptop-verification.md) for
+executed coverage and the remaining physical-phone gate.

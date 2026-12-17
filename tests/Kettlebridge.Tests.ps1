@@ -34,6 +34,19 @@ Assert ($null -eq [WezboxKettlebridge]::Diagnostic('token=do-not-log')) 'Drop ar
 Assert ($null -eq [WezboxKettlebridge]::Diagnostic('Forwarding from 127.0.0.1:1234 to host port 9879. secret')) 'Reject credential-bearing forwarding suffix'
 Assert ([WezboxKettlebridge]::Diagnostic('SSH: Forwarding from 127.0.0.1:1234 to host port 9879.') -ceq 'Forwarding from 127.0.0.1:1234 to host port 9879.') 'Preserve normalized forwarding only'
 Assert ([WezboxKettlebridge]::Diagnostic('Connection to client tunnel relay lost') -ceq 'Connection to client tunnel relay lost') 'Preserve transport state only'
+foreach ($code in @('http-400','http-401','http-403','http-404','http-429','http-500','http-503','tls','timeout','network','response-type','response-size','response-json')) {
+    $inner=[IO.IOException]::new('dummySECRET https://dummySECRET.example/token'); $inner.Data['KettlebridgeCode']=$code
+    $outer=[Exception]::new('dummySECRET remote body', $inner); $outer.Data['KettlebridgeCode']='dummySECRET'
+    try { throw $outer } catch { $category=Get-WezboxKettlebridgeSafeCategory $_ }
+    Assert ($category -ceq $code) 'Safe category walks inner exceptions and preserves only an allowed code'
+}
+foreach ($bad in @('dummySECRET','http-403 dummySECRET',"tls`ndummySECRET",'HTTP-403','http-999',@{secret='dummySECRET'},403)) {
+    $errorValue=[Exception]::new('dummySECRET'); $errorValue.Data['KettlebridgeCode']=$bad
+    try { throw $errorValue } catch { $category=Get-WezboxKettlebridgeSafeCategory $_ }
+    Assert ($category -ceq 'unexpected' -and -not $category.Contains('dummySECRET')) 'Malicious diagnostic data never becomes a category'
+}
+try { [WezboxKettlebridge]::Json('{"dummySECRET":') } catch { $category=Get-WezboxKettlebridgeSafeCategory $_ }
+Assert ($category -ceq 'validation') 'Wrapped JSON validation errors have a controlled fallback'
 if ($WeztermDirectory -and -not $OsContracts) { throw '-WeztermDirectory requires explicit -OsContracts.' }
 if ($WeztermDirectory) { $WeztermDirectory=[IO.Path]::GetFullPath($WeztermDirectory).TrimEnd('\') }
 if (-not $OsContracts) { Write-Host "PASS: $script:checks Kettlebridge logic checks (OS contracts not requested)"; return }
@@ -167,7 +180,9 @@ try {
         return @{version=1;requestId=$G.requestId;runId=$G.runId;digest=$G.digest;key=[WezboxKettlebridge]::Encode($key.Encrypt($aesKey,[Security.Cryptography.RSAEncryptionPadding]::OaepSHA256));iv=[WezboxKettlebridge]::Encode($v);tag=[WezboxKettlebridge]::Encode($t);ciphertext=[WezboxKettlebridge]::Encode($c)}
     }.GetNewClosure()
     foreach ($outcome in @('approved','denied','failed','expired','consumed','timeout','late-approved',
-        'pending-extension','issuing-overrun','issuing-extension','issuing-window-overrun','delivery-overrun','delivery-window-overrun','skew-approved')) {
+        'pending-extension','issuing-overrun','issuing-extension','issuing-window-overrun','delivery-overrun','delivery-window-overrun','skew-approved',
+        'create-failed','create-unclassified','receipt-failed','page-failed',
+        'pending-inflight','issuing-inflight','pending-boundary-stale','issuing-boundary-stale','pending-latency-overrun')) {
         $state=@{now=$(if ($outcome -eq 'skew-approved') {$now.AddSeconds(-2)} else {$now});creates=0;polls=0;acks=0;cancels=0;outcome=$outcome;page=$null;bodies=@{}}
         $s=@{key=$key;profile=$mode.profile;directory=$mode.directory;profilePath=$mode.path;grant=$null}
         $s.now={ $state.now }.GetNewClosure()
@@ -175,6 +190,11 @@ try {
             $seconds=switch ($state.outcome) {
                 'timeout' {181}
                 'late-approved' {if ($state.polls -eq 0) {179} elseif ($state.polls -eq 1) {6} else {1}}
+                'pending-inflight' {if ($state.polls -eq 0) {179} else {1}}
+                'pending-boundary-stale' {if ($state.polls -eq 0) {179} else {1}}
+                'pending-latency-overrun' {179}
+                'issuing-inflight' {if ($state.polls -eq 0) {179} elseif ($state.polls -eq 1) {30.4} else {1}}
+                'issuing-boundary-stale' {if ($state.polls -eq 0) {179} elseif ($state.polls -eq 1) {30.4} else {1}}
                 'issuing-overrun' {179}
                 'issuing-extension' {if ($state.polls -eq 0) {179} else {1}}
                 'delivery-overrun' {241}
@@ -183,6 +203,9 @@ try {
             $state.now=$state.now.AddSeconds($seconds)
         }.GetNewClosure()
         $s.showPage={ param($projection)
+            if ($state.outcome -eq 'page-failed') {
+                $failure=[IO.IOException]::new('dummySECRET http://127.0.0.1/private'); $failure.Data['KettlebridgeCode']='tls dummySECRET'; throw $failure
+            }
             if ($projection.ContainsKey('token') -or $projection.ContainsKey('grant')) { throw 'Browser secret' }
             $state.page=[pscustomobject]@{closed=$false;status=$null;history=@()}
             $state.page | Add-Member ScriptMethod SetStatus { param($json) $this.status=$json; $this.history += $json }
@@ -195,11 +218,18 @@ try {
             $state.bodies[$route]=$body
             if ($route -eq 'requests') {
                 $state.creates++
+                if ($state.outcome -eq 'create-failed') {
+                    $failure=[IO.IOException]::new('dummySECRET broker URL/body/token/certificate'); $failure.Data['KettlebridgeCode']='http-403'; throw $failure
+                }
+                if ($state.outcome -eq 'create-unclassified') { throw 'Custom transport prefix dummySECRET https://dummySECRET.example' }
                 if (-not $key.VerifyData([Text.Encoding]::UTF8.GetBytes("KBW1`nrequest`n$($b.payload)"),[WezboxKettlebridge]::Decode($b.signature),[Security.Cryptography.HashAlgorithmName]::SHA256,[Security.Cryptography.RSASignaturePadding]::Pkcs1)) { throw 'Wrong request proof' }
                 $grant.digest=[WezboxKettlebridge]::TextHash($b.payload); $receipt.digest=$grant.digest
                 $receipt.fingerprint=[WezboxKettlebridge]::Fingerprint($key); $receipt.expiresAt=$now.AddSeconds(180).ToString('o')
                 $code=[WezboxKettlebridge]::TextHash("$($receipt.requestId)`n$($receipt.digest)").Substring(0,8).ToUpperInvariant(); $receipt.code=$code.Substring(0,4)+'-'+$code.Substring(4)
                 if ($state.creates -eq 1 -and $state.outcome -eq 'approved') { throw 'Uncertain create response' }
+                if ($state.outcome -eq 'receipt-failed') {
+                    $badReceipt=$receipt.Clone(); $badReceipt.expiresAt='dummySECRET'; return ($badReceipt | ConvertTo-Json -Compress)
+                }
                 return ($receipt | ConvertTo-Json -Compress)
             }
             $h=if ($route -eq 'ack') {$b.cipherHash} else {$null}
@@ -209,6 +239,23 @@ try {
             if ($route -eq 'ack') { $state.acks++; if ($state.acks -eq 1) { throw 'Uncertain ACK response' }; return '{}' }
             $state.polls++
             switch ($state.outcome) {
+                { $_ -in @('pending-inflight','pending-boundary-stale','pending-latency-overrun') } {
+                    if ($state.polls -eq 1) {
+                        $state.now=$now.AddSeconds($(if ($state.outcome -eq 'pending-latency-overrun') {186} else {180.1}))
+                        return (@{state='pending';expiresAt=$now.AddSeconds(180).ToString('o')} | ConvertTo-Json -Compress)
+                    }
+                    if ($state.outcome -eq 'pending-boundary-stale') {
+                        return (@{state='pending';expiresAt=$now.AddSeconds(180).ToString('o')} | ConvertTo-Json -Compress)
+                    }
+                    if ($state.polls -eq 2) { return (@{state='issuing';expiresAt=$now.AddSeconds(209.5).ToString('o')} | ConvertTo-Json -Compress) }
+                }
+                { $_ -in @('issuing-inflight','issuing-boundary-stale') } {
+                    if ($state.polls -eq 1) { return (@{state='issuing';expiresAt=$now.AddSeconds(209.5).ToString('o')} | ConvertTo-Json -Compress) }
+                    if ($state.polls -eq 2 -or $state.outcome -eq 'issuing-boundary-stale') {
+                        $state.now=$now.AddSeconds(209.6)
+                        return (@{state='issuing';expiresAt=$now.AddSeconds(209.5).ToString('o')} | ConvertTo-Json -Compress)
+                    }
+                }
                 'pending-extension' { return (@{state='pending';expiresAt=$now.AddSeconds(181).ToString('o')} | ConvertTo-Json -Compress) }
                 'issuing-overrun' { return (@{state='issuing';expiresAt=$now.AddSeconds(211).ToString('o')} | ConvertTo-Json -Compress) }
                 'issuing-extension' { return (@{state='issuing';expiresAt=$now.AddSeconds(208+$state.polls).ToString('o')} | ConvertTo-Json -Compress) }
@@ -222,14 +269,25 @@ try {
                     if ($state.polls -eq 1) { return (@{state='issuing';expiresAt=$now.AddSeconds(209).ToString('o')} | ConvertTo-Json -Compress) }
                 }
             }
-            if ($state.outcome -in @('approved','late-approved','skew-approved')) {
+            if ($state.outcome -in @('approved','late-approved','skew-approved','pending-inflight','issuing-inflight')) {
                 if ($state.outcome -eq 'approved' -and $state.polls -eq 1) { throw 'Transient poll failure' }
                 $box=& $makeBox $grant
-                $deliveryDeadline=if ($state.outcome -eq 'late-approved') {$state.now.AddSeconds(60)} elseif ($state.outcome -eq 'skew-approved') {$now.AddSeconds(62)} else {$now.AddSeconds(60)}
+                $deliveryDeadline=if ($state.outcome -eq 'issuing-inflight') {$now.AddSeconds(269.4)} elseif ($state.outcome -in @('late-approved','pending-inflight')) {$state.now.AddSeconds(60)} elseif ($state.outcome -eq 'skew-approved') {$now.AddSeconds(62)} else {$now.AddSeconds(60)}
                 return (@{state='approved';expiresAt=$deliveryDeadline.ToString('o');grant=$box;cipherHash=[WezboxKettlebridge]::Hash([WezboxKettlebridge]::Decode($box.ciphertext))} | ConvertTo-Json -Depth 5 -Compress)
             }
             return (@{state=$(if ($state.outcome -eq 'timeout') {'pending'} else {$state.outcome});expiresAt=$receipt.expiresAt} | ConvertTo-Json -Compress)
         }.GetNewClosure()
+        if ($outcome -in @('create-failed','create-unclassified','receipt-failed','page-failed')) {
+            $failureText=$null
+            try { Get-WezboxKettlebridgeCredential $s | Out-Null } catch { $failureText=$_.ToString() }
+            $expectedStage=switch ($outcome) { 'receipt-failed' {'receipt-validation'} 'page-failed' {'local-page'} default {'request-create'} }
+            $expectedCode=switch ($outcome) { 'create-failed' {'http-403'} 'receipt-failed' {'validation'} default {'unexpected'} }
+            Assert ($failureText -ceq "Kettlebridge approval failed or expired (stage=$expectedStage; code=$expectedCode). No owner login or account switch was attempted.") 'Acquisition emits only controlled stage/category and preserves no-owner-fallback wording'
+            Assert (-not $failureText.Contains('dummySECRET') -and -not $failureText.Contains('http://') -and -not $failureText.Contains('https://')) 'Acquisition never renders remote content, raw exception or malicious error data'
+            Assert ($null -eq $s.grant -and $null -eq $state.page -and $state.polls -eq 0 -and $state.acks -eq 0) 'Early diagnostic failure returns no credentials and never opens a QR page or polls'
+            Assert ($state.creates -eq $(if ($outcome -like 'create-*') {2} else {1}) -and $state.cancels -eq $(if ($outcome -eq 'page-failed') {1} else {0})) 'Diagnostic failures preserve exact retry/cancel boundaries'
+            continue
+        }
         if ($outcome -eq 'approved') {
             $acquired=Get-WezboxKettlebridgeCredential $s
             Assert ($acquired.token -ceq $grant.token -and $state.creates -eq 2 -and $state.polls -eq 2 -and $state.acks -eq 2) 'Uncertain create/poll/ACK retries keep exact request and one issuance'
@@ -249,6 +307,11 @@ try {
             Assert ($updates.Count -eq 2 -and [WezboxKettlebridge]::Deadline($updates[0].expiresAt) -eq $now.AddSeconds(209) -and
                 [WezboxKettlebridge]::Deadline($updates[1].expiresAt) -eq $now.AddSeconds(245)) 'Local page displays bounded issuance/delivery deadlines instead of immutable180s receipt deadline'
         }
+        elseif ($outcome -in @('pending-inflight','issuing-inflight')) {
+            $acquired=Get-WezboxKettlebridgeCredential $s
+            Assert ($acquired.token -ceq $grant.token -and $state.creates -eq 1 -and $state.polls -eq 3 -and $state.cancels -eq 0) 'One same-proof confirmation observes an in-flight phase transition without reminting'
+            Assert ($receipt.expiresAt -ceq $now.AddSeconds(180).ToString('o') -and $state.acks -eq 2) 'Latency confirmation never changes receipt or absolute ceilings'
+        }
         elseif ($outcome -eq 'skew-approved') {
             $acquired=Get-WezboxKettlebridgeCredential $s
             Assert ($acquired.token -ceq $grant.token -and $state.creates -eq 1 -and $state.polls -eq 2 -and $state.cancels -eq 0) 'Client two seconds behind host accepts legitimate thirty-second issuance and sixty-second delivery windows'
@@ -258,6 +321,10 @@ try {
                 [WezboxKettlebridge]::Deadline($updates[1].expiresAt) -eq $now.AddSeconds(62)) 'Bounded clock skew does not move immutable receipt or absolute phase deadlines'
         }
         else { Reject { Get-WezboxKettlebridgeCredential $s } "Fail closed for $outcome without owner fallback"; Assert ($null -eq $s.grant -and $state.cancels -eq 1) 'Failure cancels with key proof and returns no credential' }
+        if ($outcome -in @('pending-boundary-stale','issuing-boundary-stale','pending-latency-overrun')) {
+            $maximumPolls=if ($outcome -eq 'issuing-boundary-stale') {3} elseif ($outcome -eq 'pending-boundary-stale') {2} else {1}
+            Assert ($state.polls -eq $maximumPolls) 'Unchanged or excessively delayed phase gets no further confirmation loop'
+        }
         Assert $state.page.closed 'Approval page listener is always disposed'
     }
     Add-Type -Path "$PSScriptRoot\ConnectionFixture.cs"
@@ -360,6 +427,11 @@ try {
     } $scratch $source $tools
     Assert ($setup.calls -eq 1 -and $setup.profile.authMode -ceq 'kettlebridge') 'Fresh optional setup uses existing laptop tool installer without pairing archive or owner account'
     Assert (-not (Test-Path "$scratch\setup\profiles\Fresh\profile.json")) 'Fresh setup does not create or overwrite a legacy profile'
+    $toolMapping=Get-Content "$scratch\setup\laptop-tools.json" -Raw | ConvertFrom-Json
+    Assert ($toolMapping.schema -eq 1 -and $toolMapping.role -ceq 'laptop' -and $toolMapping.weztermDirectory -ceq $tools.directory) 'Fresh setup records nonsecret reusable laptop tool metadata'
+    $additional=Get-WezboxKettlebridgeProfile "$scratch\setup" Second https://broker.example
+    Assert ($additional.profile.authMode -ceq 'kettlebridge' -and $additional.profile.weztermDirectory -ceq $tools.directory) 'A second target needs no same-name legacy profile or repeated setup'
+    Assert (-not (Test-Path "$scratch\setup\profiles\Second\profile.json")) 'New target creation does not fabricate a legacy profile'
     Write-Host "PASS: $script:checks Kettlebridge checks (including opt-in OS contracts)"
 }
 finally {

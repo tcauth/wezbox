@@ -23,11 +23,20 @@ function Get-WezboxKettlebridgeProfile {
     }
     else {
         if (-not $Tools) {
+            $toolsPath = "$Root\laptop-tools.json"
             $legacyPath = "$Root\profiles\$Name\profile.json"
-            if (-not (Test-Path $legacyPath)) { throw 'Install prerequisites first with setup-laptop.ps1 -Kettlebridge -Name <name>.' }
-            $legacy = Get-Content -LiteralPath $legacyPath -Raw | ConvertFrom-Json
-            if ($legacy.role -ne 'laptop') { throw 'Kettlebridge client mode requires laptop tools.' }
-            $Tools = @{ directory = $legacy.weztermDirectory; devtunnel = $legacy.devtunnel; pwsh = $legacy.pwsh }
+            if (Test-Path $toolsPath) {
+                if ((Get-Item $toolsPath -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Invalid laptop tools metadata path.' }
+                $installed = Get-Content -LiteralPath $toolsPath -Raw | ConvertFrom-Json
+                if ($installed.schema -ne 1 -or $installed.role -cne 'laptop') { throw 'Unsupported laptop tools metadata.' }
+                $Tools = @{ directory = $installed.weztermDirectory; devtunnel = $installed.devtunnel; pwsh = $installed.pwsh }
+            }
+            elseif (Test-Path $legacyPath) {
+                $legacy = Get-Content -LiteralPath $legacyPath -Raw | ConvertFrom-Json
+                if ($legacy.role -ne 'laptop') { throw 'Kettlebridge client mode requires laptop tools.' }
+                $Tools = @{ directory = $legacy.weztermDirectory; devtunnel = $legacy.devtunnel; pwsh = $legacy.pwsh }
+            }
+            else { throw 'Install prerequisites first with setup-laptop.ps1 -Kettlebridge -Name <name>.' }
         }
         $version = (Get-Content "$Root\dependencies.json" -Raw | ConvertFrom-Json).wezterm.version
         $profile = [pscustomobject]@{
@@ -100,17 +109,31 @@ function Invoke-WezboxKettlebridgeRequest {
     }
 }
 
+function Get-WezboxKettlebridgeSafeCategory {
+    param([Management.Automation.ErrorRecord]$ErrorRecord)
+    $fallback = 'unexpected'
+    for ($cause = $ErrorRecord.Exception; $null -ne $cause; $cause = $cause.InnerException) {
+        $code = $cause.Data['KettlebridgeCode']
+        if ($code -is [string] -and $code -cmatch '\A(?:http-[1-5][0-9]{2}|tls|timeout|network|response-type|response-size|response-json)\z') { return $code }
+        if ($cause -is [IO.InvalidDataException] -or $cause -is [FormatException] -or
+            $cause -is [Text.Json.JsonException] -or $cause -is [Security.Cryptography.CryptographicException]) { $fallback = 'validation' }
+    }
+    return $fallback
+}
+
 function Get-WezboxKettlebridgeCredential {
     param($Session)
     $profile = $Session.profile
-    if ($Session.grant -and [WezboxKettlebridge]::Deadline($Session.grant.expiresAt) -gt (& $Session.now).AddSeconds(5)) {
-        return $Session.grant
-    }
-    $Session.grant = $null
     $receipt = $null
     $page = $null
     $acknowledged = $false
+    $stage = 'grant-validation'
     try {
+        if ($Session.grant -and [WezboxKettlebridge]::Deadline($Session.grant.expiresAt) -gt (& $Session.now).AddSeconds(5)) {
+            return $Session.grant
+        }
+        $Session.grant = $null
+        $stage = 'request-build'
         $label = [Environment]::MachineName
         if ($label.Length -gt 64 -or $label -cnotmatch '^[\x20-\x7e]+$') { $label = 'Wezbox client' }
         $payloadJson = [ordered]@{
@@ -120,17 +143,33 @@ function Get-WezboxKettlebridgeCredential {
         } | ConvertTo-Json -Compress
         $encoded = [WezboxKettlebridge]::Encode([Text.Encoding]::UTF8.GetBytes($payloadJson))
         $body = @{ payload = $encoded; signature = [WezboxKettlebridge]::Sign($Session.key, "KBW1`nrequest`n$encoded") } | ConvertTo-Json -Compress
+        $stage = 'request-create'
         $text = Invoke-WezboxKettlebridgeRequest $Session 'requests' $body
+        $stage = 'receipt-validation'
         [WezboxKettlebridge]::ValidateReceipt($text, $profile.broker, $encoded,
             [WezboxKettlebridge]::Fingerprint($Session.key), (& $Session.now))
         $receipt = ConvertFrom-WezboxKettlebridgeJson $text
         $projection = @{ target = $profile.target; code = $receipt.code; approvalUrl = $receipt.approvalUrl; state = 'pending'; expiresAt = $receipt.expiresAt }
+        $stage = 'local-page'
         $page = & $Session.showPage $projection
+        $stage = 'poll'
         $pendingDeadline = [WezboxKettlebridge]::Deadline($receipt.expiresAt)
         $activeDeadline = $pendingDeadline
         $phase = 'pending'
-        while ((& $Session.now) -lt $activeDeadline) {
-            & $Session.wait
+        $boundaryRetried = $false
+        while ((& $Session.now) -lt $activeDeadline.AddSeconds(5) -and
+            (& $Session.now) -lt $pendingDeadline.AddSeconds(90)) {
+            # A response can describe the old phase while approval/issuance advances
+            # in flight. Allow one fresh poll within five seconds of that phase's
+            # deadline, never a new request or an extension of a server deadline.
+            if ((& $Session.now) -lt $activeDeadline) { & $Session.wait }
+            $pollStarted = & $Session.now
+            if ($pollStarted -ge $activeDeadline.AddSeconds(5) -or
+                $pollStarted -ge $pendingDeadline.AddSeconds(90)) { break }
+            if ($pollStarted -ge $activeDeadline) {
+                if ($boundaryRetried -or $phase -cnotin @('pending', 'issuing')) { break }
+                $boundaryRetried = $true
+            }
             $replyText = Invoke-WezboxKettlebridgeRequest $Session 'poll' (Get-WezboxKettlebridgeProof $Session $receipt 'poll')
             $reply = ConvertFrom-WezboxKettlebridgeJson $replyText
             $fields = @($reply.PSObject.Properties.Name)
@@ -157,16 +196,26 @@ function Get-WezboxKettlebridgeCredential {
                     }
                 }
             }
-            if ($deadline -le $now) { throw 'Approval phase expired.' }
+            if ($deadline -le $now) {
+                if (-not $boundaryRetried -and $reply.state -ceq $phase -and
+                    $phase -cin @('pending', 'issuing') -and $deadline -eq $activeDeadline -and
+                    $now -lt $activeDeadline.AddSeconds(5) -and $now -lt $pendingDeadline.AddSeconds(90)) { continue }
+                throw 'Approval phase expired.'
+            }
             # Phase deadlines may advance; receipt proof bindings never change.
+            if ($reply.state -cne $phase) { $boundaryRetried = $false }
             $phase = $reply.state
             $activeDeadline = $deadline
             $projection.state = $reply.state
             $projection.expiresAt = $activeDeadline.ToString('o')
+            $stage = 'local-page'
             $page.SetStatus(($projection | ConvertTo-Json -Compress))
+            $stage = 'poll'
             if ($reply.state -ne 'approved') { continue }
+            $stage = 'grant-decrypt'
             $box = $reply.grant | ConvertTo-Json -Depth 5 -Compress
             $plain = [WezboxKettlebridge]::Decrypt($Session.key, $box, $receipt.runId, $receipt.requestId, $receipt.digest)
+            $stage = 'grant-validation'
             [WezboxKettlebridge]::ValidateGrant($Session.key, $plain, $receipt.runId, $receipt.requestId,
                 $receipt.digest, $profile.target, $profile.weztermVersion, (& $Session.now))
             $grant = ConvertFrom-WezboxKettlebridgeJson $plain
@@ -174,10 +223,12 @@ function Get-WezboxKettlebridgeCredential {
             $cipherHash = [WezboxKettlebridge]::Hash([WezboxKettlebridge]::Decode($reply.grant.ciphertext))
             if ($reply.PSObject.Properties['cipherHash'] -and $reply.cipherHash -cne $cipherHash) { throw 'Encrypted receipt hash mismatch.' }
             # Persist only the public certificates and local private key required by WezTerm.
+            $stage = 'certificate-write'
             Write-WezboxText "$($Session.directory)\certs\ca.pem" $grant.caPem
             Write-WezboxText "$($Session.directory)\certs\client.pem" $grant.clientPem
             $profile.tunnelId = $grant.tunnelId; $profile.port = $grant.port
             Save-WezboxJson $Session.profilePath $profile
+            $stage = 'ack'
             $ackBody = Get-WezboxKettlebridgeProof $Session $receipt 'ack' $cipherHash
             # A matching ACK is idempotent. Retry only the exact same body, never remint after uncertain delivery.
             Invoke-WezboxKettlebridgeRequest $Session 'ack' $ackBody | Out-Null
@@ -189,7 +240,7 @@ function Get-WezboxKettlebridgeCredential {
     }
     catch {
         # Never render an exception that could contain decrypted grant material.
-        throw 'Kettlebridge approval failed or expired. No owner login or account switch was attempted.'
+        throw "Kettlebridge approval failed or expired (stage=$stage; code=$(Get-WezboxKettlebridgeSafeCategory $_)). No owner login or account switch was attempted."
     }
     finally {
         if ($page) { $page.Dispose() }
@@ -207,6 +258,10 @@ function Install-WezboxKettlebridgeLaptop {
     Protect-WezboxDirectory $InstallRoot
     $tools = Get-WezboxTools $InstallRoot $SourceRoot -Laptop
     Install-WezboxRuntime $InstallRoot $SourceRoot $tools.pwsh
+    Save-WezboxJson "$InstallRoot\laptop-tools.json" @{
+        schema = 1; role = 'laptop'; weztermDirectory = $tools.directory
+        devtunnel = $tools.devtunnel; pwsh = $tools.pwsh
+    }
     Get-WezboxKettlebridgeProfile $InstallRoot $Name $Broker $tools | Out-Null
     Write-Host "Installed optional mode. Connect with: wezbox $Name --kettlebridge"
     if (-not $NoConnect) { & $tools.pwsh -NoProfile -File "$InstallRoot\lib\Invoke-Wezbox.ps1" $Name '--kettlebridge' }
