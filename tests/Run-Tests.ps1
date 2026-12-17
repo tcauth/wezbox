@@ -185,3 +185,6 @@ finally {
         }
     }
 }
+# Negative native-process contracts intentionally return nonzero exit codes.
+# Once every assertion and cleanup passed, do not leak the last such code to CI.
+exit 0
