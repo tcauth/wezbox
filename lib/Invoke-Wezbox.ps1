@@ -4,17 +4,40 @@ param(
     [Parameter(Position = 1)][string]$Connection,
     [ValidateSet('Connect', 'Mux', 'Health', 'ConnectionStatus')][string]$Mode = 'Connect',
     [string]$ProfilePath,
-    [string]$PipeName
+    [string]$PipeName,
+    [switch]$Kettlebridge,
+    [string]$Broker,
+    [Parameter(ValueFromRemainingArguments)][string[]]$ExtraArguments
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 Import-Module "$PSScriptRoot\Wezbox.psm1" -Force -DisableNameChecking
 $root = Split-Path $PSScriptRoot -Parent
+# PowerShell -File does not bind GNU double-hyphen switches as bool parameters.
+$flags = @($ExtraArguments | Where-Object { $null -ne $_ })
+if ($Connection -like '--*') { $flags = @($Connection) + $flags; $Connection = $null }
+for ($i = 0; $i -lt $flags.Count; $i++) {
+    switch -CaseSensitive ($flags[$i]) {
+        '--kettlebridge' {
+            if ($Kettlebridge) { throw 'Duplicate Kettlebridge flag.' }
+            $Kettlebridge = $true
+        }
+        '--broker' {
+            if ($Broker -or ++$i -ge $flags.Count) { throw 'Specify --broker once, followed by its HTTPS origin.' }
+            $Broker = $flags[$i]
+        }
+        default { throw 'Unsupported Wezbox argument.' }
+    }
+}
+if ($Broker -and -not $Kettlebridge) { throw '--broker requires --kettlebridge.' }
+if ($Kettlebridge -and $Mode -ne 'Connect') { throw 'Kettlebridge is a client connection mode.' }
+$profile = $null
 $stop = $false
 if ($Mode -eq 'Connect') {
     if ($Name -eq 'list') {
         Get-ChildItem "$root\profiles" -Filter profile.json -Recurse |
+            Where-Object { ($_.FullName -like "$root\profiles\*\kettlebridge\profile.json") -eq [bool]$Kettlebridge } |
             ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json } |
             Select-Object name, role, tunnelId
         return
@@ -22,9 +45,15 @@ if ($Mode -eq 'Connect') {
     $stop = $Name -eq 'stop'
     if ($stop) { $Name = $Connection }
     Assert-WezboxName $Name
-    $ProfilePath = "$root\profiles\$Name\profile.json"
+    if ($Kettlebridge) {
+        Import-Module "$PSScriptRoot\Kettlebridge.psm1" -DisableNameChecking
+        $modeProfile = Get-WezboxKettlebridgeProfile $root $Name $Broker
+        $profile = $modeProfile.profile
+        $ProfilePath = $modeProfile.path
+    }
+    else { $ProfilePath = "$root\profiles\$Name\profile.json" }
 }
-$profile = Get-Content -LiteralPath $ProfilePath -Raw | ConvertFrom-Json
+if (-not $profile) { $profile = Get-Content -LiteralPath $ProfilePath -Raw | ConvertFrom-Json }
 $directory = Split-Path $ProfilePath -Parent
 if ($Mode -eq 'ConnectionStatus') {
     if ($profile.role -ne 'laptop') { throw 'This is not a laptop profile.' }
@@ -35,7 +64,10 @@ if ($Mode -eq 'ConnectionStatus') {
     Write-Host 'This local tab keeps the window open while disconnected. Activate the window to reconnect.'
     if ($PipeName -notmatch '^wezbox-[a-f0-9]{32}$') { throw 'Invalid local pipe identity.' }
     Add-Type -Path "$PSScriptRoot\ClientEvents.cs"
-    [WezboxPipeBridge]::Run($PipeName, $env:WEZTERM_UNIX_SOCKET)
+    if ($profile.PSObject.Properties['authMode'] -and $profile.authMode -ceq 'kettlebridge') {
+        [WezboxPipeBridge]::Run($PipeName, $env:WEZTERM_UNIX_SOCKET, 340)
+    }
+    else { [WezboxPipeBridge]::Run($PipeName, $env:WEZTERM_UNIX_SOCKET) }
     return
 }
 if ($Mode -eq 'Mux') {
@@ -93,8 +125,10 @@ if ($stop) {
     }
     return
 }
-Assert-WezboxTunnelLogin $profile.devtunnel
-$mutex = [Threading.Mutex]::new($false, "Local\$(Get-WezboxTaskPrefix $root $Name)-Connect")
+if (-not $Kettlebridge) { Assert-WezboxTunnelLogin $profile.devtunnel }
+$modeName = if ($Kettlebridge) { "$Name-kettlebridge" } else { $Name }
+$mutex = [Threading.Mutex]::new($false, "Local\$(Get-WezboxTaskPrefix $root $modeName)-Connect")
+$session = $null
 $locked = $false
 $client = $null
 $gui = $null
@@ -108,9 +142,10 @@ try {
     Add-Type -Path "$PSScriptRoot\ClientEvents.cs"
     [WezboxProcessJob]::Attach()
     $PipeName = 'wezbox-' + [guid]::NewGuid().ToString('N')
-    $events = [WezboxClientEvents]::new($PipeName)
+    $events = if ($Kettlebridge) { [WezboxClientEvents]::new($PipeName, 330) } else { [WezboxClientEvents]::new($PipeName) }
     Save-WezboxJson $pidFile @{ pid = $PID; started = (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks }
-    $tunnel = Start-WezboxClientTunnel $profile $directory
+    if ($Kettlebridge) { $session = New-WezboxKettlebridgeSession $profile $directory $ProfilePath }
+    $tunnel = Start-WezboxClientTunnel $profile $directory -Session $session
     $client = $tunnel.process
     $forwarder = [WezboxConnection]::new($tunnel.port)
     $presenceFile = "$directory\presence.json"
@@ -127,7 +162,7 @@ try {
     $info = [Diagnostics.ProcessStartInfo]::new("$($profile.weztermDirectory)\wezterm-gui.exe")
     $info.UseShellExecute = $false
     foreach ($argument in @('--config-file', $profile.config, 'start', '--always-new-process',
-            '--no-auto-connect', '--class', "wezbox-$Name")) { $info.ArgumentList.Add($argument) }
+            '--no-auto-connect', '--class', "wezbox-$modeName")) { $info.ArgumentList.Add($argument) }
     $gui = [Diagnostics.Process]::Start($info)
     [WezboxProcessJob]::Include($gui)
     $events.ObserveGui($gui)
@@ -174,6 +209,9 @@ try {
                         $port = if ($client -and -not $client.HasExited) {
                             Get-WezboxForwardedPort (Read-WezboxSharedText "$directory\connect.stdout.log") $profile.port
                         } else { 0 }
+                        # Expiry limits new connections, not an already-established TLS
+                        # session. The provider reapproves when transport recovery really
+                        # needs a new tunnel; ordinary focus must not tear down live shells.
                         $restarted = $request.restart -or -not $port -or -not (Test-WezboxPort $port)
                         if ($restarted) {
                             if ($client) {
@@ -183,7 +221,7 @@ try {
                                 $client = $null
                             }
                             $forwarder.SetTarget(0, $true)
-                            $tunnel = Start-WezboxClientTunnel $profile $directory
+                            $tunnel = Start-WezboxClientTunnel $profile $directory -Session $session
                             $client = $tunnel.process
                             $events.ObserveTunnel($client)
                             $port = $tunnel.port
@@ -207,6 +245,7 @@ try {
     }
 }
 finally {
+    if ($session) { $session.grant = $null; $session.key.Dispose() }
     if ($events) { $events.Dispose() }
     if ($forwarder) { $forwarder.Dispose() }
     if ($gui) {

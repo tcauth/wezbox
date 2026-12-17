@@ -74,10 +74,26 @@ public static class WezboxFakeTunnel
         }
         if (args.Length > 0 && args[0] == "user")
         {
+            if (Environment.GetEnvironmentVariable("WEZBOX_TEST_LOGGED_OUT") == "1")
+            {
+                Console.Error.WriteLine("Fixture is logged out");
+                return 42;
+            }
             Console.WriteLine("{\"status\":\"Logged in\"}");
             return 0;
         }
-        if (args.Length != 2 || args[0] != "connect") return 2;
+        if (args.Length == 4 && args[0] == "connect" && args[2] == "--access-token" && args[3] == "-")
+        {
+            Console.InputEncoding = new System.Text.UTF8Encoding(false, true);
+            string credential = Console.ReadLine();
+            if (credential != "test-only-credential-☃" || Console.Read() != -1) return 43;
+            // Deliberately hostile diagnostics: the native connector must discard these before disk.
+            Console.WriteLine(credential);
+            Console.Error.WriteLine("access-token=" + credential);
+            Console.WriteLine("Forwarding from 127.0.0.1:1234 to host port 9879. " + credential);
+        }
+        else if (args.Length != 2 || args[0] != "connect" ||
+            Environment.GetEnvironmentVariable("WEZBOX_TEST_LOGGED_OUT") == "1") return 2;
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         Console.WriteLine("Forwarding from 127.0.0.1:{0} to host port 9879.",

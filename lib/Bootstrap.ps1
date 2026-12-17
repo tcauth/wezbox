@@ -24,23 +24,47 @@ function Initialize-WezboxRoot {
     }
 }
 
-function Enter-WezboxPowerShell {
-    param([string]$Script, [System.Collections.IDictionary]$Parameters, [string]$InstallRoot)
-    if ([Environment]::OSVersion.Platform -ne 'Win32NT' -or
-        [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -ne 'X64') {
-        throw 'Wezbox currently supports Windows x64 only.'
+function Get-WezboxOSArchitecture {
+    # Windows PowerShell's .NET Framework reports X64 under x64 emulation on ARM64.
+    if ($PSVersionTable.PSVersion.Major -lt 6) {
+        $processor = Get-CimInstance Win32_Processor -ErrorAction Stop | Select-Object -First 1
+        switch ([int]$processor.Architecture) {
+            0 { return 'X86' }
+            5 { return 'Arm' }
+            9 { return 'X64' }
+            12 { return 'Arm64' }
+            default { return 'Unknown' }
+        }
     }
-    Initialize-WezboxRoot $InstallRoot
-    if ($PSVersionTable.PSVersion -ge [version]'7.4') { return }
-    if ($Parameters.Keys -contains 'PairingPassword') {
-        throw 'Pass SecureString parameters from PowerShell 7.4 or later, or omit them to use the password prompt.'
+    return [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+}
+
+function Assert-WezboxPlatform {
+    param(
+        [ValidateSet('DevBox', 'Laptop')][string]$Role = 'DevBox',
+        [PlatformID]$Platform = [Environment]::OSVersion.Platform,
+        [string]$Architecture
+    )
+    if ($Platform -ne 'Win32NT') { throw 'Wezbox requires Windows.' }
+    if (-not $Architecture) { $Architecture = Get-WezboxOSArchitecture }
+    if ($Architecture -eq 'X64' -or ($Role -eq 'Laptop' -and $Architecture -eq 'Arm64')) { return }
+    throw 'Wezbox supports Windows x64 only for DevBox hosts; laptops also support Windows ARM64 using x64 WezTerm under Windows emulation.'
+}
+
+function Test-WezboxPowerShell {
+    param([string]$Executable)
+    try {
+        $version = & $Executable -NoProfile -Command '$PSVersionTable.PSVersion.ToString()' 2>$null
+        return $LASTEXITCODE -eq 0 -and [version]$version -ge [version]'7.4'
     }
+    catch { return $false }
+}
+
+function Get-WezboxPowerShell {
+    param([string]$InstallRoot)
     $pwsh = Get-Command pwsh.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     $executable = if ($pwsh) { $pwsh.Source } else { $null }
-    if ($executable) {
-        $version = & $executable -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
-        if ([version]$version -lt [version]'7.4') { $executable = $null }
-    }
+    if ($executable -and -not (Test-WezboxPowerShell $executable)) { $executable = $null }
     if (-not $executable) {
         $dependency = (Get-Content "$PSScriptRoot\..\dependencies.json" -Raw | ConvertFrom-Json).powershell
         $directory = Join-Path $InstallRoot "tools\powershell-$($dependency.version)"
@@ -58,7 +82,25 @@ function Enter-WezboxPowerShell {
             }
             finally { if (Test-Path $archive) { Remove-Item $archive } }
         }
+        if (-not (Test-WezboxPowerShell $executable)) {
+            throw 'The portable x64 PowerShell bootstrap must run PowerShell 7.4 or later. Install a supported pwsh.exe or repair the portable installation.'
+        }
     }
+    return $executable
+}
+
+function Enter-WezboxPowerShell {
+    param(
+        [string]$Script, [System.Collections.IDictionary]$Parameters, [string]$InstallRoot,
+        [ValidateSet('DevBox', 'Laptop')][string]$Role = 'DevBox'
+    )
+    Assert-WezboxPlatform -Role $Role
+    Initialize-WezboxRoot $InstallRoot
+    if ($PSVersionTable.PSVersion -ge [version]'7.4') { return }
+    if ($Parameters.Keys -contains 'PairingPassword') {
+        throw 'Pass SecureString parameters from PowerShell 7.4 or later, or omit them to use the password prompt.'
+    }
+    $executable = Get-WezboxPowerShell $InstallRoot
     $arguments = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $Script)
     foreach ($key in $Parameters.Keys) {
         if ($Parameters[$key] -is [Management.Automation.SwitchParameter]) {
@@ -67,5 +109,8 @@ function Enter-WezboxPowerShell {
         else { $arguments += @("-$key", [string]$Parameters[$key]) }
     }
     & $executable @arguments
-    exit $LASTEXITCODE
+    # The version probe may leave a function-local LASTEXITCODE=0 in Windows
+    # PowerShell. Use this invocation's success flag, not that stale probe value.
+    if (-not $?) { exit 1 }
+    exit 0
 }

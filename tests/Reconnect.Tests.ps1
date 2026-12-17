@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$WeztermDirectory)
+param([Parameter(Mandatory)][string]$WeztermDirectory, [switch]$Kettlebridge)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -17,6 +17,7 @@ $script:checks = 0
 $originalSocket = $env:WEZTERM_UNIX_SOCKET
 $originalUser = $env:USER
 $originalTarget = $env:WEZBOX_TEST_TARGET
+$originalLoggedOut = $env:WEZBOX_TEST_LOGGED_OUT
 
 function Assert {
     param([bool]$Condition, [string]$Message)
@@ -61,10 +62,11 @@ try {
         '--config-file', "$scratch\server.lua")
     Wait-Condition { Test-WezboxPort $serverPort } | Out-Null
     $root = "$scratch\laptop"
-    $directory = "$root\profiles\Work"
+    $directory = if ($Kettlebridge) { "$root\profiles\Work\kettlebridge" } else { "$root\profiles\Work" }
     Protect-WezboxDirectory "$root\lib"
     Protect-WezboxDirectory "$directory\certs"
     Copy-Item "$source\lib\*" "$root\lib"
+    Copy-Item "$source\dependencies.json" "$root\dependencies.json"
     foreach ($file in @('ca.pem', 'client.pem', 'client-key.pem')) {
         Copy-Item "$scratch\certs\$file" "$directory\certs\$file"
     }
@@ -80,12 +82,52 @@ try {
     Invoke-WezboxNative "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe" @(
         '/nologo', '/target:exe', "/out:$fixture", "$PSScriptRoot\ConnectionFixture.cs") | Out-Null
     $profilePath = "$directory\profile.json"
-    Save-WezboxJson $profilePath @{
+    $profileData = @{
         name = 'Work'; role = 'laptop'; port = 9879; tunnelId = 'test'
         devtunnel = $fixture; pwsh = $shell; weztermDirectory = $WeztermDirectory
         config = "$directory\wezterm.lua"
     }
-    $connector = Start-IsolatedProcess $shell @('-NoProfile', '-File', $runtime, 'Work')
+    $connectorArguments = @('-NoProfile', '-File', $runtime, 'Work')
+    if ($Kettlebridge) {
+        $profileData.schema = 1; $profileData.authMode = 'kettlebridge'; $profileData.target = 'Work'
+        $profileData.broker = 'https://isolated.example'
+        $profileData.weztermVersion = (Get-Content "$source\dependencies.json" -Raw | ConvertFrom-Json).wezterm.version
+        # Replace only this task-owned copy's approval boundary; native token-stdin,
+        # supervision, forwarder, GUI, and mTLS stay real. Never use an account or broker.
+        $module = "$root\lib\Kettlebridge.psm1"
+        $injection = @'
+function New-WezboxKettlebridgeSession {
+    param($Profile, [string]$Directory, [string]$ProfilePath)
+    $key = [Security.Cryptography.RSA]::Create(3072)
+    return @{key=$key; profile=$Profile; directory=$Directory; profilePath=$ProfilePath
+        grant=@{expiresAt=[DateTimeOffset]::UtcNow.AddHours(1).ToString('o')}
+        credentialProvider={ param($Session)
+            if ([WezboxKettlebridge]::Deadline($Session.grant.expiresAt) -le [DateTimeOffset]::UtcNow.AddSeconds(5)) {
+                [IO.File]::AppendAllText((Join-Path $Session.directory 'approval-count.txt'), "approval`n")
+                $Session.grant=@{expiresAt=[DateTimeOffset]::UtcNow.AddHours(1).ToString('o')}
+            }
+            return @{token='test-only-credential-☃'}
+        }}
+}
+'@
+        [IO.File]::AppendAllText($module, "`n$injection`n", [Text.UTF8Encoding]::new($false))
+        # Expire the in-memory grant on demand without touching the public profile.
+        $text = [IO.File]::ReadAllText($runtime)
+        $expiry = '$restarted = $request.restart -or -not $port -or -not (Test-WezboxPort $port)'
+        Assert ($text.Contains($expiry)) 'Test can locate the credential-expiry decision'
+        $text = $text.Replace($expiry, @'
+if ($session -and (Test-Path "$directory\expire-test-grant")) {
+                            $session.grant.expiresAt = [DateTimeOffset]::UtcNow.AddSeconds(-1).ToString('o')
+                            Remove-Item "$directory\expire-test-grant"
+                        }
+                        $restarted = $request.restart -or -not $port -or -not (Test-WezboxPort $port)
+'@)
+        Write-WezboxText $runtime $text
+        $connectorArguments += '--kettlebridge'
+        $env:WEZBOX_TEST_LOGGED_OUT = '1'
+    }
+    Save-WezboxJson $profilePath $profileData
+    $connector = Start-IsolatedProcess $shell $connectorArguments
     $presence = Wait-Condition {
         $value = Read-WezboxClientState "$directory\presence.json"
         if ($value -and $value.PSObject.Properties['socket']) { return $value }
@@ -172,6 +214,17 @@ f = assert(io.open(count_file, 'wb')); f:write(tostring(count + 1)); f:close()
     $tunnelPort = Get-WezboxForwardedPort (Read-WezboxSharedText "$directory\connect.stdout.log") 9879
     $owner = @(Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $tunnelPort -State Listen)[0].OwningProcess
     $tunnel = Get-Process -Id $owner
+    if ($Kettlebridge) {
+        # Expiry must not interrupt a still-working TLS session on ordinary focus.
+        Write-WezboxText "$directory\expire-test-grant" 'expire task-only credential'
+        Write-WezboxText $focus '1'
+        Wait-Condition { -not (Test-Path "$directory\expire-test-grant") } | Out-Null
+        $tunnel.Refresh()
+        Assert (-not $tunnel.HasExited) 'Focus after credential expiry preserves the healthy tunnel'
+        Assert (-not (Test-Path "$directory\approval-count.txt")) 'Healthy attached session does not request reapproval'
+        Write-WezboxText $focus '0'
+        Start-Sleep -Seconds 3
+    }
     Stop-Process -Id $tunnel.Id
     $tunnel.WaitForExit()
     Start-Sleep -Seconds 65
@@ -188,6 +241,7 @@ f = assert(io.open(count_file, 'wb')); f:write(tostring(count + 1)); f:close()
     Write-WezboxText "$directory\reconnect-result.json" 'legacy-locked'
     $requestLock = [IO.FileStream]::new("$directory\reconnect.json", 'Open', 'Read', [IO.FileShare]::None)
     $resultLock = [IO.FileStream]::new("$directory\reconnect-result.json", 'Open', 'Read', [IO.FileShare]::None)
+    if ($Kettlebridge) { Write-WezboxText "$directory\expire-test-grant" 'expire task-only credential' }
     Write-WezboxText $focus '1'
     $after = @(Wait-Condition {
         $rows = @(Get-Panes)
@@ -204,6 +258,11 @@ f = assert(io.open(count_file, 'wb')); f:write(tostring(count + 1)); f:close()
         if ($value.Contains($marker)) { return $value }
     }
     Assert ($content.Contains($marker)) 'Existing remote shell transcript survives tunnel recovery'
+    if ($Kettlebridge) {
+        Assert (([IO.File]::ReadAllLines("$directory\approval-count.txt")).Count -eq 1) 'Expired credential invokes approval boundary exactly once'
+        Assert (-not (Read-WezboxSharedText "$directory\connect.stdout.log").Contains('test-only-credential')) 'Native token stdout is discarded before disk'
+        Assert (-not (Read-WezboxSharedText "$directory\connect.stderr.log").Contains('test-only-credential')) 'Native token stderr is discarded before disk'
+    }
     $requestLock.Dispose(); $requestLock = $null
     $resultLock.Dispose(); $resultLock = $null
     Assert ([IO.File]::ReadAllText("$directory\reconnect.json") -eq 'legacy-locked' -and
@@ -217,7 +276,8 @@ f = assert(io.open(count_file, 'wb')); f:write(tostring(count + 1)); f:close()
     Stop-Process -Id $connector.Id
     $connector.WaitForExit()
     Assert ($gui.WaitForExit(10000)) 'Explicit connector stop ends its owned GUI'
-    Write-Host "PASS: $script:checks checks: named-pipe bridge, retained GUI, >60-second outage and remote shell preservation"
+    $modeLabel = if ($Kettlebridge) { 'Kettlebridge with fake approval/service boundary' } else { 'legacy fixture' }
+    Write-Host "PASS: $script:checks checks ($modeLabel): named-pipe bridge, retained GUI, >60-second outage and remote shell preservation"
 }
 catch {
     Write-Host "Reconnect test failure: $($_.Exception.Message)"
@@ -253,6 +313,7 @@ finally {
     $env:WEZTERM_UNIX_SOCKET = $originalSocket
     $env:USER = $originalUser
     $env:WEZBOX_TEST_TARGET = $originalTarget
+    $env:WEZBOX_TEST_LOGGED_OUT = $originalLoggedOut
     foreach ($process in @($connector, $gui, $tunnel, $server)) {
         if ($process) {
             if (-not $process.HasExited) { Stop-Process -Id $process.Id -ErrorAction SilentlyContinue }

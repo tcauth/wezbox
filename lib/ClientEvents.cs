@@ -64,10 +64,14 @@ public sealed class WezboxClientEvents : IDisposable
     private Process gui;
     private Process tunnel;
     private int disposed;
+    private readonly int responseSeconds;
     public string PipeName { get; private set; }
 
-    public WezboxClientEvents(string pipeName)
+    public WezboxClientEvents(string pipeName) : this(pipeName, 75) { }
+    public WezboxClientEvents(string pipeName, int responseSeconds)
     {
+        if (responseSeconds < 75 || responseSeconds > 330) throw new ArgumentOutOfRangeException(nameof(responseSeconds));
+        this.responseSeconds = responseSeconds;
         PipeName = pipeName;
         // Construct before starting the background loop so startup/access errors
         // fail the bootstrap rather than leave an invisible failed Task.
@@ -128,7 +132,7 @@ public sealed class WezboxClientEvents : IDisposable
                     Signal();
                     using (var response = CancellationTokenSource.CreateLinkedTokenSource(stop.Token))
                     {
-                        response.CancelAfter(TimeSpan.FromSeconds(75));
+                        response.CancelAfter(TimeSpan.FromSeconds(responseSeconds));
                         string json = await request.Reply.Task.WaitAsync(response.Token).ConfigureAwait(false);
                         await WriteFrame(pipe, json, response.Token).ConfigureAwait(false);
                         // Disconnect discards unread buffered output on Windows.
@@ -200,11 +204,11 @@ public sealed class WezboxClientEvents : IDisposable
 // carries requests; OSC 1337 user variables deliver asynchronous GUI events.
 public static class WezboxPipeBridge
 {
-    private static string Exchange(string pipeName, string request)
+    private static string Exchange(string pipeName, string request, int responseSeconds)
     {
         using (var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut,
             PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly))
-        using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(80)))
+        using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(responseSeconds)))
         {
             pipe.ConnectAsync(3000, timeout.Token).GetAwaiter().GetResult();
             WezboxClientEvents.WriteFrame(pipe, request, timeout.Token).GetAwaiter().GetResult();
@@ -219,8 +223,10 @@ public static class WezboxPipeBridge
         Console.Out.Flush();
     }
 
-    public static void Run(string pipeName, string socket)
+    public static void Run(string pipeName, string socket) { Run(pipeName, socket, 80); }
+    public static void Run(string pipeName, string socket, int responseSeconds)
     {
+        if (responseSeconds < 80 || responseSeconds > 340) throw new ArgumentOutOfRangeException(nameof(responseSeconds));
         Process self = Process.GetCurrentProcess();
         string next = JsonSerializer.Serialize(new { request = 0, hello = true,
             pid = self.Id, started = self.StartTime.ToUniversalTime().Ticks, socket = socket });
@@ -231,7 +237,7 @@ public static class WezboxPipeBridge
             {
                 WezboxPipeRequest request = WezboxPipeRequest.Parse(next);
                 id = request.Id;
-                Emit(Exchange(pipeName, next));
+                Emit(Exchange(pipeName, next, responseSeconds));
             }
             catch (Exception error) when (error is IOException || error is InvalidDataException || error is TimeoutException ||
                 error is OperationCanceledException || error is JsonException ||

@@ -57,17 +57,8 @@ try {
     Initialize-WezboxRoot "$scratch\managed"
     Initialize-WezboxRoot "$scratch\managed"
     Assert (Test-Path "$scratch\managed\wezbox-install.json") 'Installation root initialization is repeatable'
-    $windowsPowerShell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
-    $bootstrapRejectedName = $false
-    $expectedBootstrapError = if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -eq 'X64') {
-        'Use a name starting'
-    } else { 'Windows x64 only' }
-    try {
-        Invoke-WezboxNative $windowsPowerShell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
-            "$source\setup-devbox.ps1", '-Name', 'invalid name', '-InstallRoot', "$scratch\bootstrap install") | Out-Null
-    }
-    catch { $bootstrapRejectedName = $_.Exception.Message.Contains($expectedBootstrapError) }
-    Assert $bootstrapRejectedName 'Windows PowerShell bootstrap respects architecture and name validation'
+    . "$PSScriptRoot\Bootstrap.Tests.ps1"
+    . "$PSScriptRoot\Installer.Tests.ps1"
     $username = [Security.Principal.WindowsIdentity]::GetCurrent().Name.Split('\')[-1]
     $certs = "$scratch\certs"
     New-WezboxCertificates $certs $username
@@ -194,3 +185,6 @@ finally {
         }
     }
 }
+# Negative native-process contracts intentionally return nonzero exit codes.
+# Once every assertion and cleanup passed, do not leak the last such code to CI.
+exit 0
