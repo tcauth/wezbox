@@ -24,7 +24,11 @@ jobs:
         shell: pwsh
         run: ./tests/Kettlebridge.Tests.ps1 -OsContracts
   macos-client:
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15-intel, macos-15]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
