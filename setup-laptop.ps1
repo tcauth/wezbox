@@ -2,7 +2,7 @@
 param(
     [string]$PairingFile,
     [string]$Name,
-    [string]$InstallRoot = "$env:LOCALAPPDATA\Wezbox",
+    [string]$InstallRoot,
     [Security.SecureString]$PairingPassword,
     [switch]$NoConnect,
     [switch]$Kettlebridge,
@@ -10,9 +10,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-. "$PSScriptRoot\lib\Bootstrap.ps1"
+. "$PSScriptRoot/lib/Bootstrap.ps1"
+Assert-WezboxLaptopSetup -Kettlebridge:$Kettlebridge -NoConnect:$NoConnect
+if (-not $InstallRoot) { $InstallRoot = Get-WezboxDefaultRoot }
 Enter-WezboxPowerShell -Script $PSCommandPath -Parameters $PSBoundParameters -InstallRoot $InstallRoot -Role Laptop
-Import-Module "$PSScriptRoot\lib\Wezbox.psm1" -Force -DisableNameChecking
+Import-Module "$PSScriptRoot/lib/Wezbox.psm1" -Force -DisableNameChecking
 if ($Kettlebridge) {
     Import-Module "$PSScriptRoot\lib\Kettlebridge.psm1" -Force -DisableNameChecking
     Install-WezboxKettlebridgeLaptop -Name $Name -Broker $Broker -InstallRoot $InstallRoot -SourceRoot $PSScriptRoot -NoConnect:$NoConnect
