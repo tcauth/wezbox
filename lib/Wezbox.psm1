@@ -478,16 +478,33 @@ function Install-WezboxRuntime {
     param([string]$InstallRoot, [string]$SourceRoot, [string]$PowerShell)
     $platform = Get-WezboxPlatform
     $comparison = if ($platform.isWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
-    foreach ($directory in @('lib', 'bin', 'profiles', 'exports')) {
+    foreach ($directory in @('lib', 'bin', 'profiles', 'exports', 'skills', 'docs')) {
         Protect-WezboxDirectory (Join-Path $InstallRoot $directory)
     }
     foreach ($file in @('Wezbox.psm1', 'Bootstrap.ps1', 'Platform.ps1', 'Invoke-Wezbox.ps1', 'ProcessJob.cs', 'MacWatchdog.ps1',
             'Connection.cs', 'ClientEvents.cs', 'RetainedClient.lua', 'Kettlebridge.psm1', 'KettlebridgeLocal.cs',
+            'WezboxCommand.ps1', 'Exec.ps1', 'Exec.psm1', 'ExecRunner.ps1', 'ExecTransport.cs',
             'kettlebridge.html', 'kettlebridge-app.js', 'kettlebridge-qr-1.4.4.js', 'kettlebridge-qr.LICENSE')) {
         $from = [IO.Path]::GetFullPath("$SourceRoot/lib/$file")
         $to = [IO.Path]::GetFullPath("$InstallRoot/lib/$file")
         Assert-WezboxNotLink $to
         if (-not [string]::Equals($from, $to, $comparison)) { Copy-Item -LiteralPath $from -Destination $to -Force }
+    }
+    $skillDirectory = Join-Path $InstallRoot 'skills/wezbox-exec'
+    Protect-WezboxDirectory $skillDirectory
+    $skillSource = [IO.Path]::GetFullPath("$SourceRoot/skills/wezbox-exec/SKILL.md")
+    $skillTarget = [IO.Path]::GetFullPath((Join-Path $skillDirectory 'SKILL.md'))
+    Assert-WezboxNotLink $skillTarget
+    if (-not [string]::Equals($skillSource, $skillTarget, $comparison)) {
+        Copy-Item -LiteralPath $skillSource -Destination $skillTarget -Force
+    }
+    $docsDirectory = Join-Path $InstallRoot 'docs'
+    Protect-WezboxDirectory $docsDirectory
+    $docsSource = [IO.Path]::GetFullPath("$SourceRoot/docs/headless-exec.md")
+    $docsTarget = [IO.Path]::GetFullPath((Join-Path $docsDirectory 'headless-exec.md'))
+    Assert-WezboxNotLink $docsTarget
+    if (-not [string]::Equals($docsSource, $docsTarget, $comparison)) {
+        Copy-Item -LiteralPath $docsSource -Destination $docsTarget -Force
     }
     $manifest = "$InstallRoot/dependencies.json"
     Assert-WezboxNotLink $manifest
@@ -496,7 +513,7 @@ function Install-WezboxRuntime {
     }
     $bin = Join-Path $InstallRoot 'bin'
     $launcher = Join-Path $bin $(if ($platform.isWindows) { 'wezbox.cmd' } else { 'wezbox' })
-    $runtime = [IO.Path]::GetFullPath("$InstallRoot/lib/Invoke-Wezbox.ps1")
+    $runtime = [IO.Path]::GetFullPath("$InstallRoot/lib/WezboxCommand.ps1")
     Write-WezboxText $launcher (Get-WezboxLauncherText $PowerShell $runtime $platform)
     if ($platform.isMacOS) {
         [IO.File]::SetUnixFileMode($launcher, ([IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite -bor [IO.UnixFileMode]::UserExecute))

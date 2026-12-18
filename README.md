@@ -16,9 +16,9 @@ under Windows x64 emulation (not an ARM64-native WezTerm build), and experimenta
 Intel/Apple Silicon **Mac clients** through Kettlebridge. DevBox hosts remain
 Windows x64 only. Run setup in PowerShell as your normal user, not an administrator.
 
-Retained-window reconnection, Kettlebridge and macOS support are on `main`, not in
-the pinned `v0.1.0` preview. Use a current source checkout and `setup-laptop.ps1`
-for these features. MacBook users should start with the
+Retained-window reconnection, Kettlebridge, macOS support and headless exec require
+current source, not the pinned `v0.1.0` preview. Use a current source checkout and
+`setup-laptop.ps1` for these features. MacBook users should start with the
 [macOS client instructions](#experimental-macos-laptop-client); the Windows
 bootstrap commands below still install the original preview.
 
@@ -282,6 +282,39 @@ byte-transparent forwarder keeps
 the GUI's address stable when a restarted tunnel chooses a different local port.
 TLS remains end-to-end; certificate and hostname verification are unchanged,
 and established forwarding connections have no idle timeout.
+
+## Headless remote commands (Windows)
+
+Current source installs `wezbox exec` for **Windows clients and Windows hosts**;
+no WezTerm GUI process/window is required or launched. Existing Windows/macOS GUI
+connections are unchanged. Use an existing authorized laptop profile:
+
+```powershell
+wezbox exec --help
+wezbox exec Work -- pwsh.exe -NoProfile -Command "Get-Date"
+wezbox exec Work --kettlebridge -- whoami.exe
+```
+
+Exec uses the private Dev Tunnel and verified mTLS through a custom .NET bridge
+to the pinned CLI. A remote runner captures separate stdout/stderr bytes, native
+exit status and a durable receipt; it does not scrape the child's screen. Stdin
+is EOF, output is buffered (default combined cap 1 MiB), and no cross-stream
+ordering is promised. `--json` returns stdout/stderr as base64 byte strings.
+Kettlebridge prints approval/QR-page links for manual opening, without launching
+a browser. Legacy profiles use their existing Dev Tunnel login.
+
+The installed Windows command dispatches through `WezboxCommand.ps1`; its `.cmd`
+launcher retains Windows quoting limitations. For exact argv, invoke installed
+`lib\Exec.ps1` via `pwsh -NoProfile -File` with an argument array. Use
+`--remote-pwsh` with an absolute host PowerShell 7 path if it is absent from PATH.
+After a timeout/disconnect, the command **may have run**: retain its ID and query
+`wezbox exec Work --status ID --json` in the same auth mode; never blindly retry
+under a new ID. Exec isolates its workspace/certificates from the GUI connector.
+
+See [headless exec usage, limits and receipts](docs/headless-exec.md) and the
+[bundled agent skill](skills/wezbox-exec/SKILL.md). Setup includes the skill under
+`<InstallRoot>\skills\wezbox-exec`; manual discovery-copy instructions are in the
+guide, with no global skill/settings changes performed automatically.
 
 ## What setup changes
 
