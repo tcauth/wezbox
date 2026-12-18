@@ -3,7 +3,7 @@ param([switch]$OsContracts, [string]$WeztermDirectory)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $source = Split-Path $PSScriptRoot -Parent
-Import-Module "$source\lib\Kettlebridge.psm1" -Force -DisableNameChecking
+Import-Module "$source/lib/Kettlebridge.psm1" -Force -DisableNameChecking
 $script:checks = 0
 function Assert([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw "FAIL: $Message" }
@@ -48,11 +48,36 @@ foreach ($bad in @('dummySECRET','http-403 dummySECRET',"tls`ndummySECRET",'HTTP
 try { [WezboxKettlebridge]::Json('{"dummySECRET":') } catch { $category=Get-WezboxKettlebridgeSafeCategory $_ }
 Assert ($category -ceq 'validation') 'Wrapped JSON validation errors have a controlled fallback'
 if ($WeztermDirectory -and -not $OsContracts) { throw '-WeztermDirectory requires explicit -OsContracts.' }
-if ($WeztermDirectory) { $WeztermDirectory=[IO.Path]::GetFullPath($WeztermDirectory).TrimEnd('\') }
 if (-not $OsContracts) { Write-Host "PASS: $script:checks Kettlebridge logic checks (OS contracts not requested)"; return }
+$platform = Get-WezboxPlatform
+if ($WeztermDirectory) {
+    if (-not $platform.isWindows) { throw '-WeztermDirectory exercises pinned Windows mux binaries and is Windows-only.' }
+    $WeztermDirectory=[IO.Path]::GetFullPath($WeztermDirectory).TrimEnd('\', '/')
+}
 
-# Explicit opt-in: task-owned files/keys/listeners/processes only; no GUI, owner identity, tunnels or installed runtime.
-$scratch = "$source\.kettlebridge-test-$([guid]::NewGuid().ToString('N'))"
+# Explicit opt-in: task-owned files/keys/listeners/processes only; no GUI, owner identity, real tunnels or installed runtime.
+# Run in a fresh pwsh process: a ProcessJob type loaded by another suite requires its own attached supervisor.
+$scratch = Join-Path $source ('.kettlebridge-test-' + [guid]::NewGuid().ToString('N'))
+function Invoke-TestLauncher([string]$Launcher, [string[]]$Arguments) {
+    if (-not $platform.isWindows) { return Invoke-WezboxNative $Launcher $Arguments }
+    # cmd.exe uses its own quote rules, not the CommandLineToArgvW escaping used
+    # by ProcessStartInfo.ArgumentList. This fixture uses only trusted arguments.
+    $info=[Diagnostics.ProcessStartInfo]::new((Join-Path $env:SystemRoot 'System32/cmd.exe'))
+    $info.UseShellExecute=$false; $info.RedirectStandardOutput=$true; $info.RedirectStandardError=$true
+    $quoted=@($Arguments | ForEach-Object { '"' + $_ + '"' }) -join ' '
+    $info.Arguments='/d /s /c ""' + $Launcher + '" ' + $quoted + '"'
+    $process=[Diagnostics.Process]::Start($info)
+    try {
+        $output=$process.StandardOutput.ReadToEndAsync(); $errorText=$process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(30000)) { throw 'Platform launcher fixture timed out.' }
+        if ($process.ExitCode -ne 0) { throw "Platform launcher fixture failed: $($errorText.GetAwaiter().GetResult())" }
+        return $output.GetAwaiter().GetResult().TrimEnd()
+    }
+    finally {
+        if (-not $process.HasExited) { $process.Kill($true); $null=$process.WaitForExit(10000) }
+        $process.Dispose()
+    }
+}
 $objects = @(); $client = $null; $page = $null; $echo = $null; $mux = $null
 $oldTarget = $env:WEZBOX_TEST_TARGET; $oldLoggedOut = $env:WEZBOX_TEST_LOGGED_OUT
 try {
@@ -125,38 +150,58 @@ try {
         Reject { [WezboxKettlebridge]::Decrypt($key,($changed | ConvertTo-Json -Compress),$grant.runId,$grant.requestId,$grant.digest) } "Reject box tampering: $field"
     }
 
-    $root="$scratch\fresh"; Protect-WezboxDirectory $root
-    Copy-Item "$source\dependencies.json" $root
+    $root="$scratch/fresh"; Protect-WezboxDirectory $root
+    Copy-Item "$source/dependencies.json" $root
     $shell=(Get-Process -Id $PID).Path
     $tools=@{directory='test-only-tools';devtunnel='test-only.exe';pwsh=$shell}
-    Protect-WezboxDirectory "$root\profiles\Work\certs"
-    Write-WezboxText "$root\profiles\Work\profile.json" '{"legacy":"untouched"}'
-    Write-WezboxText "$root\profiles\Work\certs\client-key.pem" 'legacy-key-untouched'
-    $legacyHash=(Get-FileHash "$root\profiles\Work\profile.json").Hash
+    Protect-WezboxDirectory "$root/profiles/Work/certs"
+    Write-WezboxText "$root/profiles/Work/profile.json" '{"legacy":"untouched"}'
+    Write-WezboxText "$root/profiles/Work/certs/client-key.pem" 'legacy-key-untouched'
+    $legacyHash=(Get-FileHash "$root/profiles/Work/profile.json").Hash
     $mode=Get-WezboxKettlebridgeProfile $root Work https://broker.example $tools
     $session=New-WezboxKettlebridgeSession $mode.profile $mode.directory $mode.path; $objects += $session.key
-    Assert ($mode.directory -eq "$root\profiles\Work\kettlebridge") 'Mode-specific profile subtree'
-    Assert ((Get-FileHash "$root\profiles\Work\profile.json").Hash -eq $legacyHash) 'Opt-in leaves legacy profile bit-identical'
-    Assert ([IO.File]::ReadAllText("$root\profiles\Work\certs\client-key.pem") -ceq 'legacy-key-untouched') 'Opt-in leaves legacy key bit-identical'
+    Assert ($mode.directory -eq (Join-Path $root 'profiles/Work/kettlebridge')) 'Mode-specific profile subtree'
+    Assert ((Get-FileHash "$root/profiles/Work/profile.json").Hash -eq $legacyHash) 'Opt-in leaves legacy profile bit-identical'
+    Assert ([IO.File]::ReadAllText("$root/profiles/Work/certs/client-key.pem") -ceq 'legacy-key-untouched') 'Opt-in leaves legacy key bit-identical'
     $again=New-WezboxKettlebridgeSession $mode.profile $mode.directory $mode.path; $objects += $again.key
     Assert ([WezboxKettlebridge]::Fingerprint($again.key) -ceq [WezboxKettlebridge]::Fingerprint($session.key)) 'Native RSA key survives reconnect'
-    $acl=Get-Acl $mode.directory
-    Assert ($acl.AreAccessRulesProtected -and $acl.Access.Count -eq 3) 'Mode directory restricted to current user/SYSTEM/Admins'
-    Protect-WezboxDirectory "$root\lib"
-    Copy-Item "$source\lib\*" "$root\lib"
-    # Exercise exact .cmd %* -> -File argument handling without connecting, opening GUI or acquiring credentials.
-    $cmd="$root\test.cmd"
-    Write-WezboxText $cmd "@`"$shell`" -NoProfile -File `"$root\lib\Invoke-Wezbox.ps1`" %*`r`n"
-    Invoke-WezboxNative "$env:SystemRoot\System32\cmd.exe" @('/d','/c',"$cmd stop Work --kettlebridge --broker https://broker.example") | Out-Null
-    Assert ((Get-Content $mode.path -Raw | ConvertFrom-Json).broker -ceq 'https://broker.example') 'Exact double-hyphen flags survive .cmd forwarding'
-    Protect-WezboxDirectory "$root\profiles\Legacy"
-    Save-WezboxJson "$root\profiles\Legacy\profile.json" @{name='Legacy';role='laptop';tunnelId='legacy-only'}
-    $legacyList=Invoke-WezboxNative $shell @('-NoProfile','-File',"$root\lib\Invoke-Wezbox.ps1",'list')
-    $modeList=Invoke-WezboxNative $shell @('-NoProfile','-File',"$root\lib\Invoke-Wezbox.ps1",'list','--kettlebridge')
+    if ($platform.isWindows) {
+        $acl=Get-Acl $mode.directory
+        Assert ($acl.AreAccessRulesProtected -and $acl.Access.Count -eq 3) 'Mode directory restricted to current user/SYSTEM/Admins'
+    }
+    else {
+        $privateDirectory=[IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite -bor [IO.UnixFileMode]::UserExecute
+        $privateFile=[IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite
+        foreach ($directory in @($mode.directory, (Join-Path $mode.directory 'certs'))) {
+            Assert ([IO.File]::GetUnixFileMode($directory) -eq $privateDirectory) 'Mode and key directories are exactly 0700'
+        }
+        foreach ($file in @($mode.path, (Join-Path $mode.directory 'certs/client-key.pem'))) {
+            Assert ([IO.File]::GetUnixFileMode($file) -eq $privateFile) 'Profile and private key files are exactly 0600'
+        }
+    }
+    Protect-WezboxDirectory "$root/lib"
+    Copy-Item "$source/lib/*" "$root/lib"
+    # Exercise the shipped platform launcher forwarding without connecting or acquiring credentials.
+    $launcher=Join-Path $root $(if ($platform.isWindows) {'test.cmd'} else {'test'})
+    $forwarding=Join-Path $root 'forwarding.ps1'
+    Write-WezboxText $forwarding 'ConvertTo-Json -InputObject @($args) -Compress'
+    Write-WezboxText $launcher (Get-WezboxLauncherText $shell $forwarding $platform)
+    $forwardedArguments=@('stop','Work','--kettlebridge','--broker','https://broker.example','space and 雪')
+    if ($platform.isMacOS) { [IO.File]::SetUnixFileMode($launcher, $privateDirectory) }
+    $forwarded=Invoke-TestLauncher $launcher $forwardedArguments
+    Assert ($forwarded -ceq (ConvertTo-Json -InputObject $forwardedArguments -Compress)) 'Platform launcher preserves exact flags, argument boundaries and UTF-8'
+    Write-WezboxText $launcher (Get-WezboxLauncherText $shell (Join-Path $root 'lib/Invoke-Wezbox.ps1') $platform)
+    if ($platform.isMacOS) { [IO.File]::SetUnixFileMode($launcher, $privateDirectory) }
+    Invoke-TestLauncher $launcher @('stop','Work','--kettlebridge','--broker','https://broker.example') | Out-Null
+    Assert ((Get-Content $mode.path -Raw | ConvertFrom-Json).broker -ceq 'https://broker.example') 'Exact double-hyphen flags survive platform launcher forwarding'
+    Protect-WezboxDirectory "$root/profiles/Legacy"
+    Save-WezboxJson "$root/profiles/Legacy/profile.json" @{name='Legacy';role='laptop';tunnelId='legacy-only'}
+    $legacyList=Invoke-WezboxNative $shell @('-NoProfile','-File',"$root/lib/Invoke-Wezbox.ps1",'list')
+    $modeList=Invoke-WezboxNative $shell @('-NoProfile','-File',"$root/lib/Invoke-Wezbox.ps1",'list','--kettlebridge')
     Assert ($legacyList.Contains('Legacy') -and -not $legacyList.Contains('Work')) 'Default listing does not implicitly include optional-mode profiles'
     Assert ($modeList.Contains('Work') -and -not $modeList.Contains('Legacy')) 'Optional listing is explicitly mode-specific'
     $projection='{"target":"Work","code":"ABCD-EF01","approvalUrl":"https://broker.example/wezbox/approve#locator","state":"pending","expiresAt":"2030-01-01T00:00:00Z"}'
-    $page=[WezboxKettlebridgePage]::new("$source\lib\kettlebridge.html","$source\lib\kettlebridge-qr-1.4.4.js","$source\lib\kettlebridge-app.js",$projection)
+    $page=[WezboxKettlebridgePage]::new("$source/lib/kettlebridge.html","$source/lib/kettlebridge-qr-1.4.4.js","$source/lib/kettlebridge-app.js",$projection)
     $http=[Net.Http.HttpClient]::new(); $objects += $http
     $response=$http.GetAsync($page.Url+'status').GetAwaiter().GetResult()
     Assert ($response.IsSuccessStatusCode -and $response.Content.ReadAsStringAsync().Result -ceq $projection) 'Loopback GET returns only projected status'
@@ -170,7 +215,7 @@ try {
         $r=$http.Send($request); Assert (-not $r.IsSuccessStatusCode) "Local page rejects $case"; $r.Dispose(); $request.Dispose()
     }
     $page.Dispose(); $page=$null
-    Assert ((Get-FileHash "$source\lib\kettlebridge-qr-1.4.4.js").Hash.ToLowerInvariant() -ceq '18ae399f81182bc9de916e9c77b195df20cc58d6f2d55a62b085a299f1bf1780') 'Vendored QR source hash is pinned'
+    Assert ((Get-FileHash "$source/lib/kettlebridge-qr-1.4.4.js").Hash.ToLowerInvariant() -ceq '18ae399f81182bc9de916e9c77b195df20cc58d6f2d55a62b085a299f1bf1780') 'Vendored QR source hash is pinned'
     # Acquisition observations are injected; no browser/network/sleep in these state-machine contracts.
     $makeBox = {
         param($G)
@@ -327,10 +372,18 @@ try {
         }
         Assert $state.page.closed 'Approval page listener is always disposed'
     }
-    Add-Type -Path "$PSScriptRoot\ConnectionFixture.cs"
+    Add-Type -Path "$PSScriptRoot/ConnectionFixture.cs"
     $echo=[WezboxTestEcho]::new(); $env:WEZBOX_TEST_TARGET=[string]$echo.Port; $env:WEZBOX_TEST_LOGGED_OUT='1'
-    $exe="$scratch\fake-tunnel.exe"
-    Invoke-WezboxNative "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe" @('/nologo','/target:exe',"/out:$exe","$PSScriptRoot\ConnectionFixture.cs") | Out-Null
+    if ($platform.isWindows) {
+        $exe=Join-Path $scratch 'fake-tunnel.exe'
+        Invoke-WezboxNative (Join-Path $env:SystemRoot 'Microsoft.NET/Framework64/v4.0.30319/csc.exe') @('/nologo','/target:exe',"/out:$exe",(Join-Path $PSScriptRoot 'ConnectionFixture.cs')) | Out-Null
+    }
+    else {
+        $exe=Join-Path $scratch 'fake-tunnel'
+        Write-WezboxText $exe (Get-WezboxLauncherText $shell (Join-Path $PSScriptRoot 'FakeTunnel.ps1') $platform)
+        [IO.File]::SetUnixFileMode($exe, $privateDirectory)
+        Assert ([IO.File]::GetUnixFileMode($exe) -eq $privateDirectory) 'Fake CLI wrapper is owner-executable only (0700)'
+    }
     Reject { Assert-WezboxTunnelLogin $exe } 'Fake CLI is explicitly logged out'
     $p=[pscustomobject]@{devtunnel=$exe;tunnelId='test.usw2';port=9879}
     $nativeSession=@{calls=0;credentialProvider={param($s) $s.calls++; return @{token='test-only-credential-☃'}}}
@@ -341,34 +394,89 @@ try {
         try { $tcp.ReceiveTimeout=3000; $tcp.GetStream().WriteByte(42); Assert ($tcp.GetStream().ReadByte() -eq 42) 'Fake CLI accepts four arguments and UTF8/no-BOM stdin until EOF' }
         finally { $tcp.Dispose() }
         $client.Kill(); $client.WaitForExit(); $client.Dispose(); $client=$null
-        $logs=[IO.File]::ReadAllText("$scratch\connect.stdout.log")+[IO.File]::ReadAllText("$scratch\connect.stderr.log")
+        $logs=[IO.File]::ReadAllText("$scratch/connect.stdout.log")+[IO.File]::ReadAllText("$scratch/connect.stderr.log")
         Assert (-not $logs.Contains('test-only-credential') -and -not $logs.Contains('access-token')) 'Hostile stdout/stderr are sanitized before disk'
     }
     Assert ($nativeSession.calls -eq 2) 'Same credential-provider seam called for connect and reconnect'
-    # Reach initial acquisition on a fresh mode profile while owner preflight would fail; do not launch a GUI.
-    [IO.File]::AppendAllText("$root\lib\Kettlebridge.psm1", "`nfunction Get-WezboxKettlebridgeCredential { throw 'Fixture acquisition reached while logged out' }`n")
+    # Reach initial acquisition while owner preflight would fail; do not launch a GUI.
+    # Only the copied provider is replaced. Keep Invoke-Wezbox, the Mac OS/identity
+    # guards, real AttachMac, guardian handshake and outer worker supervision intact.
+    $providerFixture=@'
+
+function Get-WezboxKettlebridgeCredential {
+    param($Session)
+    $observation=@{reached=$true}
+    if ([Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([Runtime.InteropServices.OSPlatform]::OSX)) {
+        $worker=[Diagnostics.Process]::GetCurrentProcess()
+        $guardian=[WezboxProcessJob]::MacGuardian
+        try {
+            $observation.worker=@{pid=$worker.Id;started=$worker.StartTime.ToUniversalTime().Ticks;path=$worker.MainModule.FileName}
+            $observation.guardian=@{pid=$guardian.Id;started=$guardian.StartTime.ToUniversalTime().Ticks;path=$guardian.MainModule.FileName}
+            $observation.endpointRoot=[WezboxProcessJob]::MacEndpointRoot
+        }
+        finally { $worker.Dispose() }
+    }
+    Save-WezboxJson (Join-Path $Session.directory 'dispatch-fixture.json') $observation
+    throw 'Fixture acquisition reached while logged out'
+}
+'@
+    [IO.File]::AppendAllText((Join-Path $root 'lib/Kettlebridge.psm1'), $providerFixture)
     $mode.profile.devtunnel=$exe; Save-WezboxJson $mode.path $mode.profile
-    $reached=$false
-    try { Invoke-WezboxNative $shell @('-NoProfile','-File',"$root\lib\Invoke-Wezbox.ps1",'Work','--kettlebridge') | Out-Null }
-    catch { $reached=$_.Exception.Message.Contains('Fixture acquisition reached while logged out') }
-    Assert $reached 'Initial Invoke dispatch reaches credential provider before any owner login or legacy profile read'
+    $dispatchInfo=[Diagnostics.ProcessStartInfo]::new($shell)
+    $dispatchInfo.UseShellExecute=$false; $dispatchInfo.RedirectStandardOutput=$true; $dispatchInfo.RedirectStandardError=$true
+    foreach ($argument in @('-NoLogo','-NoProfile','-File',(Join-Path $root 'lib/Invoke-Wezbox.ps1'),'Work','--kettlebridge')) {
+        $dispatchInfo.ArgumentList.Add($argument)
+    }
+    $dispatch=[Diagnostics.Process]::Start($dispatchInfo)
+    try {
+        # The Mac worker inherits stderr from its outer launcher. Drain it instead
+        # of assuming the outer launcher's generic nonzero exception has the marker.
+        $dispatchOutput=$dispatch.StandardOutput.ReadToEndAsync()
+        $dispatchError=$dispatch.StandardError.ReadToEndAsync()
+        Assert ($dispatch.WaitForExit(60000)) 'Initial dispatch terminates within its bounded fixture deadline'
+        Assert ($dispatch.ExitCode -ne 0) 'Initial credential-provider failure propagates a nonzero launcher exit'
+        Assert ($dispatchOutput.Wait(10000) -and $dispatchError.Wait(10000)) 'All initial dispatch diagnostic handles close after worker failure'
+        Assert ($dispatchError.GetAwaiter().GetResult().Contains('Fixture acquisition reached while logged out')) 'Initial Invoke dispatch reaches credential provider before any owner login or legacy profile read'
+        $observation=Get-Content (Join-Path $mode.directory 'dispatch-fixture.json') -Raw | ConvertFrom-Json
+        Assert $observation.reached 'Copied provider records initial acquisition without a broker, phone or owner login'
+        if ($platform.isMacOS) {
+            Assert ($observation.endpointRoot -cmatch '^/tmp/wezbox-[0-9a-f]{32}$') 'Initial dispatch retains real AttachMac and the production short endpoint root'
+            foreach ($identity in @($observation.worker,$observation.guardian)) {
+                Assert ($identity.pid -gt 1 -and $identity.started -gt 0 -and $identity.path -ceq $shell) 'Initial dispatch records task-owned worker/guardian identity and executable'
+                $clock=[Diagnostics.Stopwatch]::StartNew()
+                do {
+                    $owned=Get-Process -Id $identity.pid -ErrorAction SilentlyContinue
+                    try { $stillAlive=$owned -and $owned.StartTime.ToUniversalTime().Ticks -eq $identity.started }
+                    finally { if ($owned) { $owned.Dispose() } }
+                    if ($stillAlive) { Start-Sleep -Milliseconds 50 }
+                } while ($stillAlive -and $clock.ElapsedMilliseconds -lt 10000)
+                Assert (-not $stillAlive) 'Initial acquisition failure cleans up its real Mac worker and guardian'
+            }
+            Assert (-not (Test-Path -LiteralPath $observation.endpointRoot)) 'Initial acquisition failure leaves no Mac endpoint root or IPC sockets'
+            Assert (-not (Test-Path (Join-Path $mode.directory 'connector.json'))) 'Initial acquisition failure removes its connector identity record'
+        }
+    }
+    finally {
+        if (-not $dispatch.HasExited) { $dispatch.Kill($true); $null=$dispatch.WaitForExit(10000) }
+        $dispatch.Dispose()
+    }
     if ($WeztermDirectory) {
-        $dep=Get-Content "$source\dependencies.json" -Raw | ConvertFrom-Json
+        $dep=Get-Content "$source/dependencies.json" -Raw | ConvertFrom-Json
         foreach ($binary in @('wezterm.exe','wezterm-mux-server.exe')) {
-            Assert ((Get-FileHash "$WeztermDirectory\$binary").Hash -eq $dep.wezterm.files.$binary) 'Opt-in headless binaries match pinned hashes'
+            Assert ((Get-FileHash "$WeztermDirectory/$binary").Hash -eq $dep.wezterm.files.$binary) 'Opt-in headless binaries match pinned hashes'
         }
         $serverKey=[Security.Cryptography.RSA]::Create(3072); $objects += $serverKey
         $serverCert=New-Leaf $serverKey 'localhost' '1.3.6.1.5.5.7.3.1'; $objects += $serverCert
         $csrLeaf=New-Leaf $csr.PublicKey; $objects += $csrLeaf
-        Protect-WezboxDirectory "$scratch\mux-certs"
-        Write-WezboxText "$scratch\mux-certs\ca.pem" $ca.ExportCertificatePem()
-        Write-WezboxText "$scratch\mux-certs\server.pem" $serverCert.ExportCertificatePem()
-        Write-WezboxText "$scratch\mux-certs\server-key.pem" $serverKey.ExportPkcs8PrivateKeyPem()
+        Protect-WezboxDirectory "$scratch/mux-certs"
+        Write-WezboxText "$scratch/mux-certs/ca.pem" $ca.ExportCertificatePem()
+        Write-WezboxText "$scratch/mux-certs/server.pem" $serverCert.ExportCertificatePem()
+        Write-WezboxText "$scratch/mux-certs/server-key.pem" $serverKey.ExportPkcs8PrivateKeyPem()
         $socket=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0); $socket.Start(); $muxPort=$socket.LocalEndpoint.Port; $socket.Stop()
-        Write-WezboxServerConfig "$scratch\mux.lua" "$scratch\mux-certs" $muxPort $shell
-        $info=[Diagnostics.ProcessStartInfo]::new("$WeztermDirectory\wezterm-mux-server.exe")
+        Write-WezboxServerConfig "$scratch/mux.lua" "$scratch/mux-certs" $muxPort $shell
+        $info=[Diagnostics.ProcessStartInfo]::new("$WeztermDirectory/wezterm-mux-server.exe")
         $info.UseShellExecute=$false; $info.CreateNoWindow=$true; $info.Environment['USER']='host-user'
-        $info.ArgumentList.Add('--config-file'); $info.ArgumentList.Add("$scratch\mux.lua")
+        $info.ArgumentList.Add('--config-file'); $info.ArgumentList.Add("$scratch/mux.lua")
         $mux=[Diagnostics.Process]::Start($info); $muxStarted=$mux.StartTime.ToUniversalTime().Ticks
         for ($i=0; $i -lt 50 -and -not (Test-WezboxPort $muxPort); $i++) { Start-Sleep -Milliseconds 100 }
         Assert (Test-WezboxPort $muxPort) 'Task-owned pinned headless mux starts without a GUI or shells'
@@ -407,11 +515,11 @@ try {
         Reject { Test-MuxTls $wrongCn -ObserveRejection } 'Pinned WezTerm rejects CSR key certificate whose CN is not host USER'
         $client.Kill(); $client.WaitForExit(); $client.Dispose(); $client=$null
         $owned=Get-Process -Id $mux.Id
-        Assert ($owned.StartTime.ToUniversalTime().Ticks -eq $muxStarted -and $owned.Path -ieq "$WeztermDirectory\wezterm-mux-server.exe") 'Mux teardown verifies PID creation time and executable ownership'
+        Assert ($owned.StartTime.ToUniversalTime().Ticks -eq $muxStarted -and $owned.Path -ieq (Join-Path $WeztermDirectory 'wezterm-mux-server.exe')) 'Mux teardown verifies PID creation time and executable ownership'
         $mux.Kill(); $mux.WaitForExit(); $mux.Dispose(); $mux=$null
         Assert (-not (Test-WezboxPort $muxPort)) 'Task-owned mux leaves no listener'
     }
-    Add-Type -Path "$source\lib\ClientEvents.cs"
+    Add-Type -Path "$source/lib/ClientEvents.cs"
     $events=[WezboxClientEvents]::new(('wezbox-'+[guid]::NewGuid().ToString('N')),330)
     try { Assert ($null -ne $events) 'Kettlebridge IPC waits for bounded phone approval without changing frame schema' } finally { $events.Dispose() }
     Reject { [WezboxClientEvents]::new('unused',331) } 'IPC approval timeout is bounded'
@@ -421,24 +529,24 @@ try {
         $script:testTools=$Tools; $script:toolCalls=0
         function script:Get-WezboxTools { $script:toolCalls++; return $script:testTools }
         function script:Assert-WezboxTunnelLogin { throw 'Owner login forbidden in optional installer' }
-        function script:Install-WezboxRuntime { param($InstallRoot,$SourceRoot) Copy-Item "$SourceRoot\dependencies.json" $InstallRoot }
-        Install-WezboxKettlebridgeLaptop -Name Fresh -Broker https://broker.example -InstallRoot "$Scratch\setup" -SourceRoot $Source -NoConnect
-        return @{calls=$script:toolCalls;profile=(Get-Content "$Scratch\setup\profiles\Fresh\kettlebridge\profile.json" -Raw | ConvertFrom-Json)}
+        function script:Install-WezboxRuntime { param($InstallRoot,$SourceRoot) Copy-Item "$SourceRoot/dependencies.json" $InstallRoot }
+        Install-WezboxKettlebridgeLaptop -Name Fresh -Broker https://broker.example -InstallRoot "$Scratch/setup" -SourceRoot $Source -NoConnect
+        return @{calls=$script:toolCalls;profile=(Get-Content "$Scratch/setup/profiles/Fresh/kettlebridge/profile.json" -Raw | ConvertFrom-Json)}
     } $scratch $source $tools
     Assert ($setup.calls -eq 1 -and $setup.profile.authMode -ceq 'kettlebridge') 'Fresh optional setup uses existing laptop tool installer without pairing archive or owner account'
-    Assert (-not (Test-Path "$scratch\setup\profiles\Fresh\profile.json")) 'Fresh setup does not create or overwrite a legacy profile'
-    $toolMapping=Get-Content "$scratch\setup\laptop-tools.json" -Raw | ConvertFrom-Json
+    Assert (-not (Test-Path "$scratch/setup/profiles/Fresh/profile.json")) 'Fresh setup does not create or overwrite a legacy profile'
+    $toolMapping=Get-Content "$scratch/setup/laptop-tools.json" -Raw | ConvertFrom-Json
     Assert ($toolMapping.schema -eq 1 -and $toolMapping.role -ceq 'laptop' -and $toolMapping.weztermDirectory -ceq $tools.directory) 'Fresh setup records nonsecret reusable laptop tool metadata'
-    $additional=Get-WezboxKettlebridgeProfile "$scratch\setup" Second https://broker.example
+    $additional=Get-WezboxKettlebridgeProfile "$scratch/setup" Second https://broker.example
     Assert ($additional.profile.authMode -ceq 'kettlebridge' -and $additional.profile.weztermDirectory -ceq $tools.directory) 'A second target needs no same-name legacy profile or repeated setup'
-    Assert (-not (Test-Path "$scratch\setup\profiles\Second\profile.json")) 'New target creation does not fabricate a legacy profile'
+    Assert (-not (Test-Path "$scratch/setup/profiles/Second/profile.json")) 'New target creation does not fabricate a legacy profile'
     Write-Host "PASS: $script:checks Kettlebridge checks (including opt-in OS contracts)"
 }
 finally {
     if ($client) { if (-not $client.HasExited) { $client.Kill() }; $client.Dispose() }
     if ($mux) {
         $owned=Get-Process -Id $mux.Id -ErrorAction SilentlyContinue
-        if ($owned -and $owned.StartTime.ToUniversalTime().Ticks -eq $muxStarted -and $owned.Path -ieq "$WeztermDirectory\wezterm-mux-server.exe") { $mux.Kill(); $mux.WaitForExit() }
+        if ($owned -and $owned.StartTime.ToUniversalTime().Ticks -eq $muxStarted -and $owned.Path -ieq (Join-Path $WeztermDirectory 'wezterm-mux-server.exe')) { $mux.Kill(); $mux.WaitForExit() }
         $mux.Dispose()
     }
     if ($page) { $page.Dispose() }; if ($echo) { $echo.Dispose() }

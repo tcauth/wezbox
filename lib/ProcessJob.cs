@@ -86,6 +86,7 @@ public static class WezboxProcessJob
 
     private const int MacPollMilliseconds = 250;
     private const int MacStartupMilliseconds = 15000;
+    private const int MacStopMilliseconds = 2000;
     private static readonly object macAttachLock = new object();
     private static int macOwnerPid;
     private static long macOwnerStarted;
@@ -93,6 +94,7 @@ public static class WezboxProcessJob
     private static string macEndpointRoot;
     private static Process macGuardian;
     private static Task macMonitor;
+    private static Task macStopMonitor;
 
     public static string MacEndpointRoot { get { return macEndpointRoot; } }
     public static Process MacGuardian { get { return macGuardian; } }
@@ -238,6 +240,11 @@ public static class WezboxProcessJob
                 // Recheck after publishing readiness to the independent monitor.
                 if (!IsMacMember(guardianPid, guardianStarted, ownerPid))
                     throw new InvalidOperationException("The guardian exited during startup.");
+                // READY has exactly one reader. A stop arriving before this
+                // independent reader starts remains buffered on the same pipe.
+                macStopMonitor = Task.Factory.StartNew(() => MonitorMacStop(macGuardian.StandardOutput.BaseStream,
+                    ownerPid, ownerStarted, guardianPid, guardianStarted, launcherPid, launcherStarted, endpointRoot),
+                    CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
             }
             catch
             {
@@ -272,6 +279,32 @@ public static class WezboxProcessJob
         finally
         {
             TerminateMacGroup(ownerPid, ownerPid, ownerStarted, macReady ? root : null);
+        }
+    }
+
+    private static void MonitorMacStop(Stream stream, int ownerPid, long ownerStarted, int guardianPid,
+        long guardianStarted, int launcherPid, long launcherStarted, string root)
+    {
+        try
+        {
+            string frame = ReadMacFrame(stream, 512, CancellationToken.None).GetAwaiter().GetResult();
+            string expected = "STOP " + Number(ownerPid) + " " + Number(ownerStarted) + " " +
+                Number(launcherPid) + " " + Number(launcherStarted) + " " +
+                Number(guardianPid) + " " + Number(guardianStarted);
+            if (frame != expected || !macReady || MacGetPid() != ownerPid ||
+                !IsMacMember(ownerPid, ownerStarted, ownerPid) ||
+                !IsMacMember(guardianPid, guardianStarted, ownerPid) ||
+                !IsSameProcess(launcherPid, launcherStarted))
+                throw new InvalidDataException("Guardian STOP frame or process identity was invalid.");
+            // Only the live, identity-bound guardian can authorize success. This
+            // thread must work even when PowerShell is blocked in approval/input.
+            Environment.Exit(0);
+        }
+        finally
+        {
+            // Exit does not unwind finally. EOF, malformed frames and every
+            // other return/failure instead take the nonzero forced-cleanup path.
+            TerminateMacGroup(ownerPid, ownerPid, ownerStarted, root);
         }
     }
 
@@ -375,7 +408,9 @@ public static class WezboxProcessJob
                 string request = await ReadMacFrame(pipe, 192, timeout.Token).ConfigureAwait(false);
                 string identity = Number(ownerPid) + " " + Number(ownerStarted);
                 bool accepted = request == "STOP " + identity;
-                // ACK is flushed before the caller starts cleanup and SIGKILL.
+                // Finish writing ACK before publishing the worker's STOP frame.
+                // Keep this connection alive through cooperative exit/cleanup so
+                // a fast worker/launcher exit cannot dispose a pending ACK write.
                 await WriteMacFrame(pipe, accepted ? "ACK " + identity : "REJECT", timeout.Token).ConfigureAwait(false);
                 return accepted;
             }
@@ -425,7 +460,26 @@ public static class WezboxProcessJob
                     throw new InvalidOperationException("The guardian left its owned session or group.");
                 if (request != null && request.IsCompleted)
                 {
-                    if (request.GetAwaiter().GetResult()) return;
+                    if (request.GetAwaiter().GetResult())
+                    {
+                        if (!IsMacMember(ownerPid, ownerStarted, ownerPid) ||
+                            !IsSameProcess(launcherPid, launcherStarted)) return;
+                        var grace = Stopwatch.StartNew();
+                        using (var timeout = new CancellationTokenSource(MacStopMilliseconds))
+                            WriteMacFrame(Console.OpenStandardOutput(),
+                                "STOP " + Number(ownerPid) + " " + Number(ownerStarted) + " " +
+                                Number(launcherPid) + " " + Number(launcherStarted) + " " +
+                                Number(guardianPid) + " " + Number(guardianStarted), timeout.Token)
+                                .WaitAsync(timeout.Token).GetAwaiter().GetResult();
+                        // The guardian remains a live group anchor while the
+                        // worker exits zero. A stopped/stuck worker cannot delay
+                        // forced cleanup indefinitely, nor can a lost launcher.
+                        while (grace.ElapsedMilliseconds < MacStopMilliseconds &&
+                            IsMacMember(ownerPid, ownerStarted, ownerPid) &&
+                            IsSameProcess(launcherPid, launcherStarted))
+                            Thread.Sleep(MacPollMilliseconds);
+                        return;
+                    }
                     pipe.Disconnect();
                     request = null;
                     accept = pipe.WaitForConnectionAsync();
