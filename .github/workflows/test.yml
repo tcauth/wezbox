@@ -13,6 +13,23 @@ jobs:
       - name: Test scripts
         shell: pwsh
         run: .\tests\Run-Tests.ps1
+      - name: Test headless command contracts
+        shell: pwsh
+        run: |
+          ./tests/Exec.Tests.ps1
+          ./tests/ExecRunner.Tests.ps1
+      - name: Test headless exec with pinned binaries
+        shell: pwsh
+        run: |
+          $pin = (Get-Content ./dependencies.json -Raw | ConvertFrom-Json).wezterm
+          $archive = Join-Path $env:RUNNER_TEMP 'wezterm.zip'
+          Invoke-WebRequest "https://github.com/wezterm/wezterm/releases/download/$($pin.version)/WezTerm-windows-$($pin.version).zip" -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ine $pin.sha256) { throw 'WezTerm archive checksum mismatch' }
+          $tools = Join-Path $env:RUNNER_TEMP 'wezterm-exec'
+          Expand-Archive $archive $tools
+          $cli = @(Get-ChildItem $tools -Filter wezterm.exe -Recurse)
+          if ($cli.Count -ne 1) { throw 'Unexpected WezTerm archive layout' }
+          ./tests/Exec.Tests.ps1 -WeztermDirectory $cli[0].DirectoryName
       - name: Test client platform and peer contracts
         shell: pwsh
         run: |
