@@ -25,6 +25,27 @@ return function(config, wezterm, options)
     end
   end
 
+  -- Presentation frames go only to the local Connection pane and never enter
+  -- the reconnect pipe. Cache them to avoid idle PTY traffic or GLOBAL churn.
+  local function show_status(window, text)
+    local value = state()
+    if value.banner == text then return end
+    local anchor = anchor_pane(window, value.anchor)
+    if not anchor then return end
+    -- Existing windows may reload this adapter while retaining an old bridge.
+    -- Never feed display frames to that bridge's reconnect request parser.
+    local vars = anchor:get_user_vars()
+    if not vars or vars.wezbox_banner ~= '1' then return end
+    local sent = pcall(function()
+      anchor:send_text(wezterm.json_encode { status = text } .. '\r')
+    end)
+    if sent then
+      value = state()
+      value.banner = text
+      save(value)
+    end
+  end
+
   config.default_domain = 'local'
   config.exit_behavior = 'Hold'
   config.status_update_interval = 2000
@@ -62,6 +83,7 @@ return function(config, wezterm, options)
     value.request = value.request + 1
     value.busy = true
     save(value)
+    show_status(window, 'CONNECTING')
     -- This writes to the local status pane only. The C# bridge owns blocking
     -- named-pipe I/O; no pipe/file reads run in WezTerm's GUI callbacks.
     anchor:send_text(wezterm.json_encode { request = value.request, restart = restart } .. '\r')
@@ -79,6 +101,7 @@ return function(config, wezterm, options)
     value.busy = true
     value.completing = true
     save(value)
+    show_status(window, 'CONNECTING')
     local ok, failure = pcall(function()
       if result.inactive or (value.request > 0 and not focused(window)) then return end
       if not result.ok then error(result.error or 'Local connection helper rejected the request') end
@@ -108,6 +131,8 @@ return function(config, wezterm, options)
     end
     value.next_retry = os.time() + value.backoff
     save(value)
+    local attached = wezterm.mux.get_domain(options.name):state() ~= 'Detached'
+    show_status(window, not ok and 'RETRYING' or (attached and 'READY' or 'OFFLINE'))
   end
   wezterm.on('user-var-changed', receive)
   wezterm.on('window-focus-changed', function(window) recover(window, true) end)
@@ -125,7 +150,18 @@ return function(config, wezterm, options)
     local was_focused = value.was_focused
     if active ~= was_focused then value.was_focused = active; save(value) end
     if active and not was_focused then recover(window, true) end
+    value = state() -- recover may have started an asynchronous request.
     local domain = wezterm.mux.get_domain(options.name)
+    if value.started and not value.busy then
+      local detached = domain:state() == 'Detached'
+      local stale = false
+      for _, remote in ipairs(remote_panes(window:mux_window())) do
+        local meta = remote:get_metadata() or {}
+        if meta.is_tardy and (meta.since_last_response_ms or 0) > 2000 then stale = true end
+      end
+      show_status(window, (detached or stale) and
+        (active and 'RETRYING' or 'OFFLINE') or 'READY')
+    end
     -- Pinned WezTerm rearms its idle timer through this setter. It now checks
     -- only in-memory state; reconnect responses arrive as pushed GUI events.
     if domain:state() == 'Detached' then

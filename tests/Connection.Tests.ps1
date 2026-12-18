@@ -60,6 +60,8 @@ finally { $readLock.Dispose() }
 
 # Reconnect transport is covered separately with owned named-pipe endpoints.
 . "$PSScriptRoot\Pipe.Tests.ps1"
+. "$PSScriptRoot\ConnectionStatus.Tests.ps1"
+. "$PSScriptRoot\ConnectionStatusBridge.Tests.ps1"
 
 Write-WezboxClientConfig "$scratch\retained.lua" $certs Work 19880 -PowerShell $shell `
     -ProfilePath "$scratch\profile with spaces.json"

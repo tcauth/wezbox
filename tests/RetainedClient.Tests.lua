@@ -1,11 +1,19 @@
 return function(client_module)
-  local events, saved, requests, sent, responses = {}, {}, {}, {}, {}
+  local events, saved, requests, sent, responses, banners = {}, {}, {}, {}, {}, {}
   local status_calls, global_writes, attaches, detaches, activations = 0, 0, 0, 0, 0
   local focus, domain_state = false, 'Attached'
   local during_attach
   local global = setmetatable({}, {
-    __index = function(_, k) return saved[k] end,
-    __newindex = function(_, k, v) global_writes = global_writes + 1; saved[k] = v end,
+    -- GLOBAL transfers copies, not references. Match WezTerm so callbacks
+    -- cannot accidentally rely on a previously-read table staying current.
+    __index = function(_, k)
+      if not saved[k] then return nil end
+      local copy = {}; for field, value in pairs(saved[k]) do copy[field] = value end; return copy
+    end,
+    __newindex = function(_, k, v)
+      global_writes = global_writes + 1
+      local copy = {}; for field, value in pairs(v) do copy[field] = value end; saved[k] = copy
+    end,
   })
   local original_open, original_remove, original_rename = io.open, os.remove, os.rename
   local domain = {
@@ -20,8 +28,10 @@ return function(client_module)
   local anchor = {
     pane_id = function() return 7 end,
     get_domain_name = function() return 'local' end,
-    get_user_vars = function() return { wezbox_result = 'initial' } end,
-    send_text = function(_, text) sent[#sent + 1] = text end,
+    get_user_vars = function() return { wezbox_result = 'initial', wezbox_banner = '1' } end,
+    send_text = function(_, text)
+      if not text:match('^banner:') then sent[#sent + 1] = text end
+    end,
   }
   local remote = {
     pane_id = function() return 8 end,
@@ -47,6 +57,7 @@ return function(client_module)
       return responses[text]
     end,
     json_encode = function(value)
+      if value.status then banners[#banners + 1] = value.status; return 'banner:' .. value.status end
       requests[#requests + 1] = { request = value.request, restart = value.restart }
       return 'encoded-request-' .. value.request
     end,
@@ -79,12 +90,15 @@ return function(client_module)
     receive(anchor, 'initial')
     assert(shared().started and not shared().busy, 'Initial pushed hello response starts the retained client')
     assert(#requests == 0 and attaches == 0, 'Initial response needs no polling request or redundant attach')
+    assert(banners[#banners] == 'READY', 'An attached domain reports READY after the hello result')
+    local idle_banners = #banners
     events['update-status'](window)
     local writes = global_writes
     for _ = 1, 2000 do events['update-status'](window) end
     assert(global_writes == writes, 'Connected idle ticks never rewrite GLOBAL state')
     assert(#requests == 0 and attaches == 0 and detaches == 0, 'Idle windows do not reconnect')
     assert(status_calls == 2001, 'Pinned WezTerm idle status timer stays armed')
+    assert(#banners == idle_banners, 'Connected idle ticks never resend a banner')
 
     focus = true
     domain_state = 'Detached'
@@ -94,6 +108,7 @@ return function(client_module)
     assert(requests[1].request == 1 and requests[1].restart == false, 'Focus sends the next request without needless restart')
     assert(sent[1] == 'encoded-request-1\r', 'Requests submit through local Connection pane stdin with a carriage return')
     assert(shared().busy and attaches == 0, 'Sending a request does not synchronously attach')
+    assert(banners[#banners] == 'CONNECTING', 'Pending recovery displays CONNECTING, not premature READY')
     for _ = 1, 100 do events['update-status'](window) end
     assert(shared().busy and #requests == 1 and attaches == 0, 'Status ticks do not poll a pending asynchronous result')
 
@@ -132,6 +147,42 @@ return function(client_module)
     assert(status_calls == 2201, 'Every owned-window status tick rearms the pinned WezTerm idle timer')
     events['update-status'](other_window)
     assert(status_calls == 2201, 'Unrelated windows do not own the retained client status timer')
+    assert(banners[#banners] == 'READY', 'Actual successful attachment reports READY')
+    domain_state = 'Detached'
+    focus = false
+    events['update-status'](window)
+    assert(banners[#banners] == 'OFFLINE', 'Unfocused detached domain reports OFFLINE')
+    local offline_banners = #banners
+    events['update-status'](window)
+    assert(#banners == offline_banners, 'Repeated offline observations do not resend the banner')
+    focus = true
+    events['window-focus-changed'](window)
+    responses.failed = { request = 2, ok = false, error = 'detailed synthetic failure' }
+    wezterm.log_error = function(message) assert(message:match('detailed synthetic failure')) end
+    receive(anchor, 'failed')
+    assert(banners[#banners] == 'RETRYING', 'Failed recovery reports RETRYING without displaying diagnostic text')
+    assert(shared().backoff == 4 and not shared().busy, 'Banner updates preserve the existing failure backoff')
+    focus = false
+    events['update-status'](window)
+    focus = true
+    events['update-status'](window)
+    assert(shared().busy and banners[#banners] == 'CONNECTING',
+      'Focus-triggered asynchronous recovery is not overwritten by an idle snapshot')
+    local original_send = anchor.send_text
+    anchor.send_text = function(_, text)
+      if text:match('^banner:') then error('Synthetic presentation-only send failure') end
+      return original_send(anchor, text)
+    end
+    responses.third = { request = 3, ok = true }
+    receive(anchor, 'third')
+    assert(not shared().busy and not shared().completing and attaches == 2,
+      'A presentation-only send failure cannot strand reconnect completion')
+    anchor.send_text = original_send
+    anchor.get_user_vars = function() return { wezbox_result = 'initial' } end
+    local legacy_banners = #banners
+    local value = shared(); value.banner = nil; saved['wezbox-test-pipe'] = value
+    events['update-status'](window)
+    assert(#banners == legacy_banners, 'Reloaded adapter sends no display frames to an existing legacy bridge')
   end)
   io.open, os.remove, os.rename = original_open, original_remove, original_rename
   assert(ok, failure)

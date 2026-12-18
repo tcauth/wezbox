@@ -92,6 +92,15 @@ Failed recovery retries with backoff while the window is focused; inactive
 windows do not restart their tunnels. Closing the connector is still an explicit
 disconnect; reopen it with `wezbox Work`.
 
+The Connection tab shows one top-of-pane banner: **WAITING**, **CONNECTING**,
+**RETRYING**, **READY**, or **OFFLINE**. It redraws in place when state or window
+size changes rather than appending timestamped checks, retries, or JSON frames.
+READY means the remote domain has attached, not merely that the tunnel answered.
+Detailed reconnect failures remain in WezTerm's diagnostic log. The renderer is
+local to this pane; it does not change retry/backoff, tunnel authentication, TLS,
+or the remote shell lifetime. After a runtime update, use a fresh connector/window
+to load the new bridge; existing windows can retain their loaded version.
+
 The persistent helper waits on C# named-pipe/process events rather than polling
 files. A random, current-user-only Windows named pipe carries bounded JSON
 request/reply frames (maximum 4096 bytes). The local Connection tab bridges pane

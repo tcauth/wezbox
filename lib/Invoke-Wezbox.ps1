@@ -124,19 +124,17 @@ if ($Mode -eq 'ConnectionStatus') {
     $socketName = [IO.Path]::GetFileName($env:WEZTERM_UNIX_SOCKET)
     if ($socketName -notmatch '^gui-sock-(\d+)$') { throw 'Missing WezTerm GUI socket identity.' }
     $guiId = [int]$Matches[1]
-    Write-Host "$($profile.name) connection status"
-    Write-Host 'This local tab keeps the window open while disconnected. Activate the window to reconnect.'
     Assert-WezboxPipeEndpoint $PipeName $platform
     Add-Type -Path "$PSScriptRoot/ClientEvents.cs"
     if ($platform.isMacOS) {
         if (-not $profile.PSObject.Properties['authMode'] -or $profile.authMode -cne 'kettlebridge' -or
             $OwnerPid -le 0 -or $OwnerStarted -le 0) { throw 'The Mac status helper requires its connector identity and Kettlebridge profile.' }
-        [WezboxPipeBridge]::RunOwned($PipeName, $env:WEZTERM_UNIX_SOCKET, 340, $OwnerPid, $OwnerStarted)
+        [WezboxPipeBridge]::RunOwned($PipeName, $env:WEZTERM_UNIX_SOCKET, 340, $OwnerPid, $OwnerStarted, $profile.name)
     }
     elseif ($profile.PSObject.Properties['authMode'] -and $profile.authMode -ceq 'kettlebridge') {
-        [WezboxPipeBridge]::Run($PipeName, $env:WEZTERM_UNIX_SOCKET, 340)
+        [WezboxPipeBridge]::Run($PipeName, $env:WEZTERM_UNIX_SOCKET, 340, $profile.name)
     }
-    else { [WezboxPipeBridge]::Run($PipeName, $env:WEZTERM_UNIX_SOCKET) }
+    else { [WezboxPipeBridge]::Run($PipeName, $env:WEZTERM_UNIX_SOCKET, 80, $profile.name) }
     return
 }
 if ($Mode -eq 'Mux') {
