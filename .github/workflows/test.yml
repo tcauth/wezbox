@@ -39,3 +39,6 @@ jobs:
           ./tests/Peer.Tests.ps1
           ./tests/NativeIdentity.Tests.ps1
           ./tests/MacProcess.Tests.ps1
+      - name: Test Kettlebridge OS contracts
+        shell: pwsh
+        run: ./tests/Kettlebridge.Tests.ps1 -OsContracts

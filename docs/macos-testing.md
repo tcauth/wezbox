@@ -1,17 +1,20 @@
 # Experimental MacBook client testing
 
 The Mac client is Kettlebridge-only. Keep the existing Windows DevBox and broker
-running normally; no host reinstall, new phone enrollment, owner login, tunnel
-permission change or main-branch merge is required to test the feature branch.
+running normally; no host reinstall, new phone enrollment, owner login or tunnel
+permission change is required. Experimental Mac client support is merged into
+`main`; this guide does not claim that real-device acceptance has passed.
 
-## 1. Get the branch and prerequisites
+## 1. Get current source and prerequisites
 
 ```sh
-git clone --branch feat/macos-kettlebridge-client https://github.com/tcauth/wezbox.git
+git clone https://github.com/tcauth/wezbox.git
 cd wezbox
 ```
 
-For an existing checkout, preserve local changes before switching branches.
+For an existing checkout, preserve local changes before updating. If testing an
+unmerged follow-up, use its reviewed source revision instead; cloning `main`
+does not include changes that have not been pushed or merged.
 
 Install these through their normal trusted distribution paths:
 
@@ -37,7 +40,11 @@ pwsh -NoProfile -File ./tests/Platform.Tests.ps1
 pwsh -NoProfile -File ./tests/Peer.Tests.ps1
 pwsh -NoProfile -File ./tests/NativeIdentity.Tests.ps1
 pwsh -NoProfile -File ./tests/MacProcess.Tests.ps1
+pwsh -NoProfile -File ./tests/Kettlebridge.Tests.ps1 -OsContracts
 ```
+
+Run each command in its own PowerShell process as shown, not by dot-sourcing the
+suites into one shared session. Process-supervision types retain session state.
 
 These tests use disposable directories, fake tools, local sockets and owned
 processes. They do not use your broker, phone, owner account, production tunnel
@@ -47,8 +54,11 @@ so a successful run is not instantaneous.
 
 The suites cover platform/setup paths, private modes, real local peer identity,
 framing/cancellation, independent status-helper lifetime, native identity checks,
-launcher/worker/guardian failure, and unrelated-process survival. They do not
-prove the actual WezTerm GUI's process topology or a phone-approved connection.
+intentional stop versus launcher/worker/guardian failure, and unrelated-process
+survival. Kettlebridge contracts additionally exercise native keys, grant
+validation, approval-state transitions, a protected loopback page and fake-CLI
+token-on-stdin transport without a real broker. They do not prove the actual
+WezTerm GUI's process topology or a phone-approved connection.
 On Windows, the same Mac process suite runs compilation/identity guards only;
 `-CompilationOnly` makes that intent explicit.
 
@@ -67,6 +77,11 @@ pwsh -NoProfile -File ./setup-laptop.ps1 \
 export PATH="$HOME/Library/Application Support/Wezbox/bin:$PATH"
 wezbox list --kettlebridge
 ```
+
+`Work` is the existing broker target, not an arbitrary new Mac host name. For a
+target registered as `laptop`, use `-Name laptop` above and
+`wezbox laptop --kettlebridge` to connect. The explicit `--kettlebridge` flag is
+required on macOS; `laptop` is not a subcommand.
 
 For a custom `-InstallRoot`, use the PATH instruction setup prints instead.
 Preparation writes local runtime files and nonsecret profile/tool metadata only.
@@ -108,7 +123,9 @@ from a queued request, HTTP response or open local window:
 - Sleep and wake the Mac, restore connectivity and repeat the same-window check.
 - Run `wezbox stop Work --kettlebridge` from another terminal. It must acknowledge
   the owned local supervisor, close the local connection and leave remote shells
-  alive. A later connection must still work.
+  alive. Check both terminals: the stop command and original connector must exit
+  successfully, without a "Mac connector exited with code" crash diagnostic.
+  A later connection must still work.
 - If a safely configured short-lived test grant is already available, verify
   that expiry does not tear down a healthy existing connection on focus. Only a
   new establishment/recovery attempt needing credentials should request approval
@@ -138,4 +155,5 @@ phone/browser session data. Inspect diagnostics before pasting them into a PR.
 Do not publish a real broker or internal target unnecessarily.
 
 Real Mac/Windows/phone acceptance remains a separate gate even when all isolated
-CI contracts pass. Keep the PR draft and unmerged until those results are reviewed.
+CI contracts pass. Record the tested revision and actual PASS/FAIL/NOT RUN results
+before describing the experimental client as accepted on a real MacBook.

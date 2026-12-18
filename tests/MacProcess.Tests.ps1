@@ -44,7 +44,33 @@ try {
 }
 finally { $self.Dispose() }
 
-foreach ($path in @($watchdog, $PSCommandPath)) {
+# Exercise the exact bounded control reader without native process/signal calls.
+# READY and STOP share one stream and must never read ahead into the next frame.
+$frameReader = [WezboxProcessJob].GetMethod('ReadMacFrame', ([Reflection.BindingFlags]::NonPublic -bor [Reflection.BindingFlags]::Static))
+function Read-MacTestFrame {
+    param([IO.Stream]$Stream, [int]$Maximum)
+    $task = $frameReader.Invoke($null, @($Stream, $Maximum, [Threading.CancellationToken]::None))
+    return $task.GetAwaiter().GetResult()
+}
+$controlStream = [IO.MemoryStream]::new([Text.Encoding]::ASCII.GetBytes("READY 1 2`nSTOP 1 2`n"))
+try {
+    Assert-MacProcess ((Read-MacTestFrame $controlStream 512) -ceq 'READY 1 2') 'Control reader reads only READY before ownership passes to the stop monitor'
+    Assert-MacProcess ($controlStream.Position -eq 10) 'READY reader does not consume any byte of an already buffered STOP frame'
+    Assert-MacProcess ((Read-MacTestFrame $controlStream 512) -ceq 'STOP 1 2') 'Next reader receives the complete buffered stop frame'
+}
+finally { $controlStream.Dispose() }
+foreach ($badFrame in @(
+    @{ bytes = [Text.Encoding]::ASCII.GetBytes('STOP'); maximum = 512; error = [IO.EndOfStreamException]; label = 'Unexpected EOF without a complete frame is rejected' },
+    @{ bytes = [Text.Encoding]::ASCII.GetBytes("STOP`t1`n"); maximum = 512; error = [IO.InvalidDataException]; label = 'Malformed control bytes are rejected' },
+    @{ bytes = [Text.Encoding]::ASCII.GetBytes("STOP 1 2`n"); maximum = 4; error = [IO.InvalidDataException]; label = 'A frame exceeding its byte bound is rejected' }
+)) {
+    $controlStream = [IO.MemoryStream]::new($badFrame.bytes)
+    try { Assert-MacException { Read-MacTestFrame $controlStream $badFrame.maximum } $badFrame.error $badFrame.label }
+    finally { $controlStream.Dispose() }
+}
+
+$shippedLauncher = Join-Path $source 'lib/Invoke-Wezbox.ps1'
+foreach ($path in @($watchdog, $shippedLauncher, $PSCommandPath)) {
     $parseErrors = $null
     $parsed = [Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$parseErrors)
     Assert-MacProcess ($parseErrors.Count -eq 0) "PowerShell parses: $path"
@@ -61,7 +87,6 @@ foreach ($path in @($watchdog, $PSCommandPath)) {
 
 # Keep this regression visible in Windows compilation-only CI as well. Inspect
 # only the shipped Mac launcher branch, not unrelated host/mux process waits.
-$shippedLauncher = Join-Path $source 'lib/Invoke-Wezbox.ps1'
 $shippedText = [IO.File]::ReadAllText($shippedLauncher)
 $launcherStart = $shippedText.IndexOf('if (-not $MacWorker) {', [StringComparison]::Ordinal)
 $attachPattern = '(?m)^[ \t]*\[WezboxProcessJob\]::AttachMac\([^\r\n]*\)[ \t]*\r?$'
@@ -242,9 +267,9 @@ function Start-MacTestProcess {
     return $process
 }
 
-function Test-MacShippedLauncherSigint {
-    param($UnrelatedIdentity)
-    $caseDirectory = Join-Path $scratch 'shipped-launcher-sigint'
+function Test-MacShippedLauncher {
+    param($UnrelatedIdentity, [ValidateSet('stop', 'worker-death', 'guardian-death', 'stuck-stop', 'sigint')][string]$Mode)
+    $caseDirectory = Join-Path $scratch ('shipped-launcher-' + $Mode)
     $runtimeLib = Join-Path $caseDirectory 'runtime/lib'
     [IO.Directory]::CreateDirectory($runtimeLib) | Out-Null
     # Copy only the source dependencies used before profile selection. The real
@@ -294,7 +319,7 @@ throw 'The blocking test worker unexpectedly resumed.'
     $boundary = $attachMatches[0].Index + $attachMatches[0].Length
     $insertion = "`n" + $injectedWorker + "`n"
     $instrumented = $shippedText.Insert($boundary, $insertion)
-    Assert-MacProcess ($instrumented.Remove($boundary, $insertion.Length) -ceq $shippedText) 'SIGINT fixture leaves every shipped launcher character unchanged outside the post-AttachMac injection'
+    Assert-MacProcess ($instrumented.Remove($boundary, $insertion.Length) -ceq $shippedText) "${Mode}: fixture leaves every shipped launcher character unchanged outside the post-AttachMac injection"
     $runtimeScript = Join-Path $runtimeLib 'Invoke-Wezbox.ps1'
     [IO.File]::WriteAllText($runtimeScript, $instrumented, $utf8)
     $instrumentedErrors = $null
@@ -338,40 +363,70 @@ finally {
         }
         $launcher = [Diagnostics.Process]::Start($info)
         $launcherIdentity = @{ pid = $launcher.Id; started = $launcher.StartTime.ToUniversalTime().Ticks }
-        $null = $launcher.StandardOutput.ReadToEndAsync()
-        $null = $launcher.StandardError.ReadToEndAsync()
+        $stdoutTask = $launcher.StandardOutput.ReadToEndAsync()
+        $stderrTask = $launcher.StandardError.ReadToEndAsync()
         $attached = Read-MacIdentity (Join-Path $caseDirectory 'attached.json')
         $root = [string]$attached.root
-        Assert-MacProcess ($root -cmatch '^/tmp/wezbox-[0-9a-f]{32}$') 'Shipped SIGINT launcher uses the production short endpoint root'
+        Assert-MacProcess ($root -cmatch '^/tmp/wezbox-[0-9a-f]{32}$') "${Mode}: shipped launcher uses the production short endpoint root"
         foreach ($label in @('worker', 'guardian', 'gui-spawn', 'tunnel-spawn')) {
             $owned += Read-MacIdentity (Join-Path $caseDirectory ($label + '.json'))
         }
         $null = Read-MacIdentity (Join-Path $caseDirectory 'gui.json')
         $null = Read-MacIdentity (Join-Path $caseDirectory 'tunnel.json')
-        Assert-MacProcess (Test-Path -LiteralPath ($root + '/bridge')) 'Shipped SIGINT fixture starts the fake tools and bridge after real AttachMac'
-        Assert-MacProcess (Test-MacIdentity $launcherIdentity) 'SIGINT targets only the identity-validated owned launcher'
-        $signalInfo = [Diagnostics.ProcessStartInfo]::new('/bin/kill')
-        $signalInfo.UseShellExecute = $false
-        $signalInfo.ArgumentList.Add('-INT')
-        $signalInfo.ArgumentList.Add([string]$launcherIdentity.pid)
+        Assert-MacProcess (Test-Path -LiteralPath ($root + '/bridge')) "${Mode}: shipped fixture starts fake tools and bridge after real AttachMac"
+        $workerIdentity = $owned[0]
+        $guardianIdentity = $owned[1]
         $clock = [Diagnostics.Stopwatch]::StartNew()
-        $signal = [Diagnostics.Process]::Start($signalInfo)
-        try {
-            Assert-MacProcess ($signal.WaitForExit(5000) -and $signal.ExitCode -eq 0) 'Native SIGINT is delivered only to the owned launcher PID, not its process group'
+        if ($Mode -in @('sigint', 'stuck-stop')) {
+            $target = if ($Mode -eq 'sigint') { $launcherIdentity } else { $workerIdentity }
+            $signalName = if ($Mode -eq 'sigint') { '-INT' } else { '-STOP' }
+            Assert-MacProcess (Test-MacIdentity $target) "${Mode}: signal targets only the identity-validated owned process"
+            $signalInfo = [Diagnostics.ProcessStartInfo]::new('/bin/kill')
+            $signalInfo.UseShellExecute = $false
+            $signalInfo.ArgumentList.Add($signalName)
+            $signalInfo.ArgumentList.Add([string]$target.pid)
+            $signal = [Diagnostics.Process]::Start($signalInfo)
+            try {
+                Assert-MacProcess ($signal.WaitForExit(5000) -and $signal.ExitCode -eq 0) "${Mode}: native signal is delivered to only the owned PID, not its process group"
+            }
+            finally { $signal.Dispose() }
         }
-        finally { $signal.Dispose() }
-        Assert-MacProcess ($launcher.WaitForExit(10000)) 'Shipped launcher exits within ten seconds of SIGINT while its setsid worker is blocked'
+        switch ($Mode) {
+            'worker-death' { Stop-MacTestIdentity $workerIdentity }
+            'guardian-death' { Stop-MacTestIdentity $guardianIdentity }
+            { $_ -in @('stop', 'stuck-stop') } {
+                # SIGSTOP freezes every worker thread without changing runtime
+                # code or the real AttachMac/guardian injection boundary. Only
+                # the guardian can bound this unresponsive cooperative stop.
+                Assert-MacProcess ([WezboxProcessJob]::RequestMacStop($root, [int]$workerIdentity.pid, [long]$workerIdentity.started)) "${Mode}: matching stop receives ACK before worker/group exit"
+                if ($Mode -eq 'stuck-stop') {
+                    Assert-MacProcess (Test-MacIdentity $guardianIdentity) 'Stuck cooperative stop retains a live guardian group anchor after ACK'
+                    Assert-MacProcess (Test-MacIdentity $workerIdentity) 'Stuck worker receives a cooperative grace period instead of immediate group SIGKILL'
+                }
+            }
+        }
+        Assert-MacProcess ($launcher.WaitForExit(10000)) "${Mode}: shipped launcher exits within ten seconds while its worker PowerShell thread is blocked"
         $unwound = Read-MacIdentity (Join-Path $caseDirectory 'pipeline-finally.json')
-        Assert-MacProcess ($unwound.pid -eq $launcherIdentity.pid -and $unwound.started -eq $launcherIdentity.started) 'SIGINT unwinds the shipped launcher pipeline rather than merely killing its OS process'
+        Assert-MacProcess ($unwound.pid -eq $launcherIdentity.pid -and $unwound.started -eq $launcherIdentity.started) "${Mode}: shipped launcher unwinds its pipeline rather than merely losing its OS process"
         foreach ($identity in $owned) {
-            Assert-MacProcess (Wait-MacCondition { -not (Test-MacIdentity $identity) } 5000) "SIGINT cleans up owned process $($identity.pid)"
+            Assert-MacProcess (Wait-MacCondition { -not (Test-MacIdentity $identity) } 5000) "${Mode}: cleans up owned process $($identity.pid)"
         }
-        Assert-MacProcess ($clock.ElapsedMilliseconds -lt 15000) 'SIGINT launcher cancellation and complete guarded-group cleanup are bounded'
-        Assert-MacProcess (-not (Test-Path -LiteralPath ($root + '/bridge'))) 'SIGINT removes the exact bridge endpoint'
-        Assert-MacProcess (-not (Test-Path -LiteralPath ($root + '/stop'))) 'SIGINT removes the exact stop endpoint'
-        Assert-MacProcess (-not (Test-Path -LiteralPath $root)) 'SIGINT removes the empty endpoint root'
-        Assert-MacProcess (Test-MacIdentity $UnrelatedIdentity) 'Unrelated process survives shipped launcher SIGINT cancellation'
-        Write-Host 'PASS: native Mac shipped launcher SIGINT cancellation'
+        Assert-MacProcess ($clock.ElapsedMilliseconds -lt 15000) "${Mode}: launcher exit and complete guarded-group cleanup are bounded"
+        Assert-MacProcess ($stdoutTask.Wait(5000) -and $stderrTask.Wait(5000)) "${Mode}: shipped launcher diagnostics close after owned group cleanup"
+        $diagnostics = $stdoutTask.GetAwaiter().GetResult() + $stderrTask.GetAwaiter().GetResult()
+        if ($Mode -eq 'stop') {
+            Assert-MacProcess ($launcher.ExitCode -eq 0) 'Explicit stop makes the unmodified shipped outer launcher exit zero'
+            Assert-MacProcess ($diagnostics -notmatch 'The Mac connector exited with code') 'Explicit stop does not produce the shipped launcher crash diagnostic'
+        }
+        elseif ($Mode -ne 'sigint') {
+            Assert-MacProcess ($launcher.ExitCode -ne 0) "${Mode}: unexpected loss or failed cooperative stop does not masquerade as success"
+            Assert-MacProcess ($diagnostics -match 'The Mac connector exited with code') "${Mode}: shipped launcher retains its crash diagnostic for forced termination"
+        }
+        Assert-MacProcess (-not (Test-Path -LiteralPath ($root + '/bridge'))) "${Mode}: removes the exact bridge endpoint"
+        Assert-MacProcess (-not (Test-Path -LiteralPath ($root + '/stop'))) "${Mode}: removes the exact stop endpoint"
+        Assert-MacProcess (-not (Test-Path -LiteralPath $root)) "${Mode}: removes the empty endpoint root"
+        Assert-MacProcess (Test-MacIdentity $UnrelatedIdentity) "${Mode}: unrelated process survives shipped launcher cleanup"
+        Write-Host "PASS: native Mac shipped launcher case $Mode"
     }
     finally {
         # Failure cleanup is still limited to known task-owned identities. Killing
@@ -398,7 +453,9 @@ try {
     [IO.Directory]::CreateDirectory($unrelatedDirectory) | Out-Null
     $unrelated = Start-MacTestProcess @('-Role', 'Leaf', '-Scratch', $unrelatedDirectory, '-LeafName', 'unrelated') ''
     $unrelatedIdentity = Read-MacIdentity (Join-Path $unrelatedDirectory 'unrelated.json')
-    Test-MacShippedLauncherSigint $unrelatedIdentity
+    foreach ($launcherMode in @('stop', 'worker-death', 'guardian-death', 'stuck-stop', 'sigint')) {
+        Test-MacShippedLauncher $unrelatedIdentity $launcherMode
+    }
     $originalTmp = [Environment]::GetEnvironmentVariable('TMPDIR')
     $longTmp = Join-Path $scratch (('t' * 110) + '/' + ('u' * 110) + '/' + ('v' * 110))
     [IO.Directory]::CreateDirectory($longTmp) | Out-Null
