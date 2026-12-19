@@ -13,6 +13,13 @@ return function(config, wezterm, options)
     end
     return panes
   end
+  local function tardy(window, milliseconds)
+    for _, pane in ipairs(remote_panes(window:mux_window())) do
+      local meta = pane:get_metadata() or {}
+      if meta.is_tardy and (meta.since_last_response_ms or 0) > milliseconds then return true end
+    end
+    return false
+  end
   local function focused(window)
     if options.is_focused then return options.is_focused(window) end
     return window:is_focused()
@@ -73,11 +80,9 @@ return function(config, wezterm, options)
     if window:window_id() ~= value.window or not value.started or
       not focused(window) or value.busy then return end
     if not force and os.time() < value.next_retry then return end
-    local restart = false
-    for _, pane in ipairs(remote_panes(window:mux_window())) do
-      local meta = pane:get_metadata() or {}
-      if meta.is_tardy and (meta.since_last_response_ms or 0) > 15000 then restart = true end
-    end
+    -- A listening Dev Tunnel port is not proof of working mux traffic. A
+    -- failed attach has no remote panes left to supply tardiness metadata.
+    local restart = value.restart_pending == true or tardy(window, 15000)
     local anchor = anchor_pane(window, value.anchor)
     if not anchor then return end
     value.request = value.request + 1
@@ -102,19 +107,22 @@ return function(config, wezterm, options)
     value.completing = true
     save(value)
     show_status(window, 'CONNECTING')
+    local attach_failed = false
     local ok, failure = pcall(function()
       if result.inactive or (value.request > 0 and not focused(window)) then return end
       if not result.ok then error(result.error or 'Local connection helper rejected the request') end
       local domain = wezterm.mux.get_domain(options.name)
       local mux_window = window:mux_window()
-      local tardy = false
-      for _, remote in ipairs(remote_panes(mux_window)) do
-        local meta = remote:get_metadata() or {}
-        if meta.is_tardy and (meta.since_last_response_ms or 0) > 2000 then tardy = true end
-      end
-      if result.restarted or tardy then domain:detach() end
+      if result.restarted or tardy(window, 2000) then domain:detach() end
       if domain:state() == 'Detached' then
+        -- Record only a real mux attach failure, not an inactive/helper error
+        -- or a later spawn/activation error. Keep it across yielded callbacks.
+        attach_failed = true
         domain:attach(mux_window)
+        attach_failed = false
+        local current = state()
+        current.restart_pending = false
+        save(current)
         local panes = remote_panes(mux_window)
         if #panes == 0 then
           local _, remote = mux_window:spawn_tab { domain = { DomainName = options.name } }
@@ -123,6 +131,7 @@ return function(config, wezterm, options)
       end
     end)
     value = state()
+    if attach_failed then value.restart_pending = true end
     value.busy = false
     value.completing = false
     if ok then value.backoff = 2 else
@@ -154,11 +163,7 @@ return function(config, wezterm, options)
     local domain = wezterm.mux.get_domain(options.name)
     if value.started and not value.busy then
       local detached = domain:state() == 'Detached'
-      local stale = false
-      for _, remote in ipairs(remote_panes(window:mux_window())) do
-        local meta = remote:get_metadata() or {}
-        if meta.is_tardy and (meta.since_last_response_ms or 0) > 2000 then stale = true end
-      end
+      local stale = tardy(window, 2000)
       show_status(window, (detached or stale) and
         (active and 'RETRYING' or 'OFFLINE') or 'READY')
     end
@@ -167,6 +172,11 @@ return function(config, wezterm, options)
     if domain:state() == 'Detached' then
       window:set_right_status(options.name .. ': disconnected; activate to reconnect')
       recover(window, false)
-    else window:set_right_status('') end
+    else
+      window:set_right_status('')
+      -- Attached-but-tardy domains otherwise never enter the recovery path.
+      -- Reading metadata is in-memory only; the bridge does all transport I/O.
+      if tardy(window, 15000) then recover(window, false) end
+    end
   end)
 end
