@@ -91,6 +91,11 @@ the tunnel and reattach to the existing remote shells in that same window.
 Failed recovery retries with backoff while the window is focused; inactive
 windows do not restart their tunnels. Closing the connector is still an explicit
 disconnect; reopen it with `wezbox Work`.
+A mux attach failure makes the next retry replace the client tunnel, even if its
+process and local listening port still look healthy. An attached domain marked
+tardy, with no response for more than 15 seconds, also schedules recovery while focused.
+These checks use the actual attach result and in-memory pane metadata: no extra
+TLS probes or healthy-idle reconnect traffic, and no restart of the remote mux.
 
 The Connection tab shows one top-of-pane banner: **WAITING**, **CONNECTING**,
 **RETRYING**, **READY**, or **OFFLINE**. It redraws in place when state or window
@@ -397,8 +402,11 @@ manual smoke test on your actual DevBox and laptop.
 
 The optional `tests\Reconnect.Tests.ps1` exercises a real isolated GUI and TLS
 mux, retains its window beyond the 60-second client timeout, then checks recovery
-after a foreground-state transition. It controls the foreground adapter because
-Windows can deny synthetic activation; it never uses your real tunnels.
+after a foreground-state transition. It also keeps a fake tunnel process and
+its TCP listener alive while dropping mux bytes, then verifies automatic recovery
+in the same focused window with the original shell transcript and mux process.
+It controls the foreground adapter because Windows can deny synthetic activation;
+it never uses your real tunnels.
 Add `-Kettlebridge` to exercise the real native token-stdin/forwarder/GUI/mTLS path
 while the fake CLI is explicitly logged out. That isolated mode substitutes only
 the approval/service boundary and verifies healthy-session expiry preservation,

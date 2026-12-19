@@ -2,6 +2,7 @@ return function(client_module)
   local events, saved, requests, sent, responses, banners = {}, {}, {}, {}, {}, {}
   local status_calls, global_writes, attaches, detaches, activations = 0, 0, 0, 0, 0
   local focus, domain_state = false, 'Attached'
+  local metadata, has_remote, now = {}, true, 1000
   local during_attach
   local global = setmetatable({}, {
     -- GLOBAL transfers copies, not references. Match WezTerm so callbacks
@@ -15,7 +16,7 @@ return function(client_module)
       local copy = {}; for field, value in pairs(v) do copy[field] = value end; saved[k] = copy
     end,
   })
-  local original_open, original_remove, original_rename = io.open, os.remove, os.rename
+  local original_open, original_remove, original_rename, original_time = io.open, os.remove, os.rename, os.time
   local domain = {
     state = function() return domain_state end,
     detach = function() detaches = detaches + 1; domain_state = 'Detached' end,
@@ -36,11 +37,11 @@ return function(client_module)
   local remote = {
     pane_id = function() return 8 end,
     get_domain_name = function() return 'Work' end,
-    get_metadata = function() return {} end,
+    get_metadata = function() return metadata end,
     activate = function() activations = activations + 1 end,
     send_text = function() error('Reconnect frames must never be sent to a remote pane') end,
   }
-  local tab = { set_title = function() end, panes = function() return {anchor, remote} end }
+  local tab = { set_title = function() end, panes = function() return has_remote and {anchor, remote} or {anchor} end }
   local mux = { window_id = function() return 1 end, tabs = function() return {tab} end }
   local window = {
     window_id = function() return 1 end,
@@ -72,6 +73,7 @@ return function(client_module)
   end
   local function shared() return saved['wezbox-test-pipe'] end
   local ok, failure = pcall(function()
+    os.time = function() return now end
     io.open = function() error('GUI callbacks must never open files or named pipes') end
     os.remove = function() error('GUI callbacks must never remove shared-state files') end
     os.rename = function() error('GUI callbacks must never rename shared-state files') end
@@ -183,7 +185,89 @@ return function(client_module)
     local value = shared(); value.banner = nil; saved['wezbox-test-pipe'] = value
     events['update-status'](window)
     assert(#banners == legacy_banners, 'Reloaded adapter sends no display frames to an existing legacy bridge')
+
+    -- Regression: the tunnel still listens, but a full mux attach times out.
+    -- Detached domains have no remote panes, so tardiness cannot request restart.
+    has_remote, domain_state = false, 'Detached'
+    now = now + 31
+    wezterm.log_error = function(message) assert(message:match('synthetic attach timeout')) end
+    events['update-status'](window)
+    local count = #requests
+    assert(requests[count].restart == false, 'A first attach attempts to reuse a seemingly healthy tunnel')
+    during_attach = function()
+      during_attach = nil
+      events['window-focus-changed'](window)
+      events['update-status'](window)
+      error('synthetic attach timeout')
+    end
+    responses.timeout = { request = requests[count].request, ok = true }
+    receive(anchor, 'timeout')
+    assert(shared().restart_pending and not shared().busy and not shared().completing,
+      'Failed attachment retains a tunnel-restart decision after yielded callbacks')
+    events['update-status'](window)
+    assert(#requests == count, 'Attach failure still obeys exponential backoff')
+    now = shared().next_retry
+    events['update-status'](window)
+    count = count + 1
+    assert(#requests == count and requests[count].restart,
+      'The next retry replaces a live-but-unresponsive tunnel even without remote panes')
+
+    -- A focus change/helper failure must not consume the pending restart.
+    focus = false
+    responses.inactive = { request = requests[count].request, ok = false, inactive = true }
+    receive(anchor, 'inactive')
+    assert(shared().restart_pending, 'Inactive result preserves the pending restart')
+    for _ = 1, 100 do events['update-status'](window) end
+    assert(#requests == count, 'Inactive windows never replace a stalled tunnel')
+    focus = true
+    events['window-focus-changed'](window)
+    count = count + 1
+    wezterm.log_error = function(message) assert(message:match('synthetic helper failure')) end
+    responses.helper_failure = { request = requests[count].request, ok = false, error = 'synthetic helper failure' }
+    receive(anchor, 'helper_failure')
+    assert(requests[count].restart and shared().restart_pending,
+      'Helper failure preserves restart intent for the following retry')
+    now = shared().next_retry
+    events['update-status'](window)
+    count = count + 1
+    has_remote = true
+    responses.recovered = { request = requests[count].request, ok = true, restarted = true }
+    receive(anchor, 'recovered')
+    assert(not shared().restart_pending and domain_state == 'Attached',
+      'Successful mux attachment clears the restart decision')
+    events['window-focus-changed'](window)
+    count = count + 1
+    assert(not requests[count].restart, 'Healthy focus after recovery does not restart again')
+    responses.healthy = { request = requests[count].request, ok = true }
+    receive(anchor, 'healthy')
+
+    -- Also cover an attached domain that stays stale without another focus event.
+    metadata = { is_tardy = true, since_last_response_ms = 15000 }
+    now = shared().next_retry
+    events['update-status'](window)
+    assert(#requests == count, 'Brief tardiness does not replace the tunnel')
+    metadata.since_last_response_ms = 15001
+    focus = false
+    events['update-status'](window)
+    assert(#requests == count, 'Unfocused attached-but-stale domain does not recover')
+    focus = true
+    -- Keep the focus snapshot current: this tick must recover due to tardiness,
+    -- not the separate window-focus-changed path.
+    value = shared(); value.was_focused = true; saved['wezbox-test-pipe'] = value
+    events['update-status'](window)
+    count = count + 1
+    assert(#requests == count and requests[count].restart,
+      'Attached-but-stalled mux triggers a tunnel replacement on a status tick')
+    for _ = 1, 100 do events['update-status'](window) end
+    assert(#requests == count, 'Stale-domain status storms keep only one recovery in flight')
+    metadata = {}
+    responses.stale_recovered = { request = requests[count].request, ok = true, restarted = true }
+    receive(anchor, 'stale_recovered')
+    writes = global_writes
+    for _ = 1, 2000 do events['update-status'](window) end
+    assert(global_writes == writes and #requests == count,
+      'Recovered healthy sessions return to zero-write, zero-request idle status ticks')
   end)
-  io.open, os.remove, os.rename = original_open, original_remove, original_rename
+  io.open, os.remove, os.rename, os.time = original_open, original_remove, original_rename, original_time
   assert(ok, failure)
 end

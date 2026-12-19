@@ -79,9 +79,14 @@ return {}
     Write-WezboxText "$scratch\retained-client-tests.lua" @"
 dofile($(ConvertTo-WezboxLuaString "$PSScriptRoot\RetainedClient.Tests.lua"))(
   $(ConvertTo-WezboxLuaString "$source\lib\RetainedClient.lua"))
+local passed = assert(io.open($(ConvertTo-WezboxLuaString "$scratch\retained-client.passed"), 'w'))
+passed:write('passed'); passed:close()
 return {}
 "@
     $keys = Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @(
         '--config-file', "$scratch\retained-client-tests.lua", 'show-keys')
-    Assert (-not [string]::IsNullOrWhiteSpace($keys)) 'Idle, focus-storm and asynchronous reconnect Lua regressions pass'
+    # show-keys can silently fall back to defaults after a Lua config error.
+    # A nonempty key table / exit 0 alone does not prove assertions executed.
+    Assert ((Test-Path "$scratch\retained-client.passed") -and
+        [IO.File]::ReadAllText("$scratch\retained-client.passed") -eq 'passed') 'Idle, focus-storm and asynchronous reconnect Lua regressions pass'
 }
