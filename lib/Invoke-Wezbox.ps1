@@ -60,14 +60,15 @@ if ($Mode -eq 'ConnectionStatus') {
     $socketName = [IO.Path]::GetFileName($env:WEZTERM_UNIX_SOCKET)
     if ($socketName -notmatch '^gui-sock-(\d+)$') { throw 'Missing WezTerm GUI socket identity.' }
     $guiId = [int]$Matches[1]
-    Write-Host "$($profile.name) connection status"
-    Write-Host 'This local tab keeps the window open while disconnected. Activate the window to reconnect.'
     if ($PipeName -notmatch '^wezbox-[a-f0-9]{32}$') { throw 'Invalid local pipe identity.' }
     Add-Type -Path "$PSScriptRoot\ClientEvents.cs"
-    if ($profile.PSObject.Properties['authMode'] -and $profile.authMode -ceq 'kettlebridge') {
-        [WezboxPipeBridge]::Run($PipeName, $env:WEZTERM_UNIX_SOCKET, 340)
+    $owner = Get-Process -Id $guiId -ErrorAction Stop
+    try {
+        $ownerStarted = $owner.StartTime.ToUniversalTime().Ticks
+        $responseSeconds = if ($profile.PSObject.Properties['authMode'] -and $profile.authMode -ceq 'kettlebridge') { 340 } else { 80 }
+        [WezboxPipeBridge]::RunOwned($PipeName, $env:WEZTERM_UNIX_SOCKET, $responseSeconds, $guiId, $ownerStarted, $profile.name)
     }
-    else { [WezboxPipeBridge]::Run($PipeName, $env:WEZTERM_UNIX_SOCKET) }
+    finally { $owner.Dispose() }
     return
 }
 if ($Mode -eq 'Mux') {
@@ -134,12 +135,17 @@ $client = $null
 $gui = $null
 $forwarder = $null
 $events = $null
+$environment = $null
+$relayLog = $null
 try {
     try { $locked = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
     if (-not $locked) { throw "Connection '$Name' is already running. Use 'wezbox stop $Name' before reconnecting." }
     Add-Type -Path "$PSScriptRoot\ProcessJob.cs"
     Add-Type -Path "$PSScriptRoot\Connection.cs"
     Add-Type -Path "$PSScriptRoot\ClientEvents.cs"
+    [WezboxDiagnostics]::Configure("$directory\recovery.jsonl")
+    [WezboxDiagnostics]::Write('supervisor', 'started', $PID)
+    $environment = [WezboxEnvironment]::new()
     [WezboxProcessJob]::Attach()
     $PipeName = 'wezbox-' + [guid]::NewGuid().ToString('N')
     $events = if ($Kettlebridge) { [WezboxClientEvents]::new($PipeName, 330) } else { [WezboxClientEvents]::new($PipeName) }
@@ -147,6 +153,9 @@ try {
     if ($Kettlebridge) { $session = New-WezboxKettlebridgeSession $profile $directory $ProfilePath }
     $tunnel = Start-WezboxClientTunnel $profile $directory -Session $session
     $client = $tunnel.process
+    [WezboxDiagnostics]::Write('tunnel', 'started', $client.Id)
+    try { $relayLog = [WezboxTunnelLogObserver]::new("$directory\connect.stdout.log") }
+    catch { [WezboxDiagnostics]::Write('relay', 'observer-unavailable') }
     $forwarder = [WezboxConnection]::new($tunnel.port)
     $presenceFile = "$directory\presence.json"
     Save-WezboxJson $presenceFile @{}
@@ -170,7 +179,13 @@ try {
     $lastRequest = 0
     $lastResult = $null
     while (-not $gui.HasExited) {
-        if ($client -and $client.HasExited) { $forwarder.SetTarget(0, $true) }
+        if ($client -and $client.HasExited) {
+            [WezboxDiagnostics]::Write('tunnel', 'process-exited', $client.ExitCode)
+            $events.ObserveTunnel($null)
+            $client.Dispose()
+            $client = $null
+            $forwarder.SetTarget(0, $true)
+        }
         $request = $events.TakeRequest()
         if ($request) {
             if ($request.Hello) {
@@ -204,6 +219,10 @@ try {
                 if (-not [WezboxConnection]::IsForeground($gui.Id)) {
                     $result = @{ request = $lastRequest; inactive = $true; ok = $false }
                 }
+                elseif (-not $environment.CanRecover) {
+                    [WezboxDiagnostics]::Write('recovery', 'deferred-environment', [int]$lastRequest)
+                    $result = @{ request = $lastRequest; deferred = $true; ok = $false }
+                }
                 else {
                     try {
                         $port = if ($client -and -not $client.HasExited) {
@@ -214,6 +233,8 @@ try {
                         # needs a new tunnel; ordinary focus must not tear down live shells.
                         $restarted = $request.restart -or -not $port -or -not (Test-WezboxPort $port)
                         if ($restarted) {
+                            $reason = if ($request.restart) { 'persistent-stall' } elseif (-not $port) { 'no-forwarded-port' } else { 'listener-unavailable' }
+                            [WezboxDiagnostics]::Write('tunnel-restart', $reason, [int]$lastRequest)
                             if ($client) {
                                 $events.ObserveTunnel($null)
                                 if (-not $client.HasExited) { Stop-Process -Id $client.Id }
@@ -221,8 +242,12 @@ try {
                                 $client = $null
                             }
                             $forwarder.SetTarget(0, $true)
+                            if ($relayLog) { $relayLog.Dispose(); $relayLog = $null }
                             $tunnel = Start-WezboxClientTunnel $profile $directory -Session $session
                             $client = $tunnel.process
+                            [WezboxDiagnostics]::Write('tunnel', 'started', $client.Id)
+                            try { $relayLog = [WezboxTunnelLogObserver]::new("$directory\connect.stdout.log") }
+                            catch { [WezboxDiagnostics]::Write('relay', 'observer-unavailable') }
                             $events.ObserveTunnel($client)
                             $port = $tunnel.port
                         }
@@ -230,6 +255,7 @@ try {
                         $result = @{ request = $lastRequest; ok = $true; restarted = $restarted }
                     }
                     catch {
+                        [WezboxDiagnostics]::Write('recovery', 'helper-failed', [int]$lastRequest)
                         $result = @{ request = $lastRequest; ok = $false; error = 'Tunnel recovery failed; see connector diagnostics.' }
                         Write-Warning "Reconnect failed; the window stays open: $($_.Exception.Message)"
                     }
@@ -247,6 +273,8 @@ try {
 finally {
     if ($session) { $session.grant = $null; $session.key.Dispose() }
     if ($events) { $events.Dispose() }
+    if ($environment) { $environment.Dispose() }
+    if ($relayLog) { $relayLog.Dispose() }
     if ($forwarder) { $forwarder.Dispose() }
     if ($gui) {
         if (-not $gui.HasExited) { Stop-Process -Id $gui.Id -ErrorAction SilentlyContinue }

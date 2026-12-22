@@ -351,6 +351,13 @@ local config = {
         if (-not $PowerShell) { throw 'Persistent client requires a PowerShell executable.' }
         if (-not $PipeName) { $PipeName = 'wezbox-' + [guid]::NewGuid().ToString('N') }
         if ($PipeName -notmatch '^wezbox-[a-f0-9]{32}$') { throw 'Invalid local pipe identity.' }
+        $responseTimeout = 90
+        if (Test-Path -LiteralPath $ProfilePath) {
+            $savedProfile = Read-WezboxClientState $ProfilePath
+            if ($savedProfile -and $savedProfile.PSObject.Properties['authMode'] -and $savedProfile.authMode -ceq 'kettlebridge') {
+                $responseTimeout = 350
+            }
+        }
         $options = @"
 local wezterm = require 'wezterm'
 local appearance = wezterm.home_dir .. '/.config/wezterm/appearance.lua'
@@ -366,6 +373,7 @@ config.hide_tab_bar_if_only_one_tab = false
 dofile($(ConvertTo-WezboxLuaString "$PSScriptRoot\RetainedClient.lua"))(config, wezterm, {
   name = '$Name',
   pipe = '$PipeName',
+  response_timeout = $responseTimeout,
   status_command = {
     $(ConvertTo-WezboxLuaString $PowerShell), '-NoLogo', '-NoProfile', '-File',
     $(ConvertTo-WezboxLuaString "$PSScriptRoot\Invoke-Wezbox.ps1"),

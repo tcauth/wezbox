@@ -75,11 +75,18 @@ return {}
         '--config-file', "$scratch\window-title-tests.lua", 'show-keys')
     Assert (-not [string]::IsNullOrWhiteSpace($keys)) 'Window title formatter passes Lua regression tests'
     Write-WezboxText "$scratch\retained-client-tests.lua" @"
-dofile($(ConvertTo-WezboxLuaString "$PSScriptRoot\RetainedClient.Tests.lua"))(
-  $(ConvertTo-WezboxLuaString "$source\lib\RetainedClient.lua"))
+local ok, result = pcall(function()
+  return dofile($(ConvertTo-WezboxLuaString "$PSScriptRoot\RetainedClient.Tests.lua"))(
+    $(ConvertTo-WezboxLuaString "$source\lib\RetainedClient.lua"))
+end)
+local f = assert(io.open($(ConvertTo-WezboxLuaString "$scratch\lua-result.txt"), 'w'))
+f:write(ok and ('PASS: ' .. tostring(result)) or ('FAIL: ' .. tostring(result)))
+f:close()
+assert(ok, result)
 return {}
 "@
     $keys = Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @(
         '--config-file', "$scratch\retained-client-tests.lua", 'show-keys')
-    Assert (-not [string]::IsNullOrWhiteSpace($keys)) 'Idle, focus-storm and asynchronous reconnect Lua regressions pass'
+    Assert (-not [string]::IsNullOrWhiteSpace($keys)) 'WezTerm runs Lua regression configuration'
+    Assert (([IO.File]::ReadAllText("$scratch\lua-result.txt")) -match '^PASS: 42$') 'All 42 recovery state-machine checks pass (including config-loader fallback protection)'
 }

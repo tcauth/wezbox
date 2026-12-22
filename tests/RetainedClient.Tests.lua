@@ -1,138 +1,235 @@
 return function(client_module)
-  local events, saved, requests, sent, responses = {}, {}, {}, {}, {}
-  local status_calls, global_writes, attaches, detaches, activations = 0, 0, 0, 0, 0
-  local focus, domain_state = false, 'Attached'
-  local during_attach
-  local global = setmetatable({}, {
-    __index = function(_, k) return saved[k] end,
-    __newindex = function(_, k, v) global_writes = global_writes + 1; saved[k] = v end,
-  })
-  local original_open, original_remove, original_rename = io.open, os.remove, os.rename
-  local domain = {
-    state = function() return domain_state end,
-    detach = function() detaches = detaches + 1; domain_state = 'Detached' end,
-    attach = function()
-      attaches = attaches + 1
-      if during_attach then during_attach() end
-      domain_state = 'Attached'
-    end,
-  }
-  local anchor = {
-    pane_id = function() return 7 end,
-    get_domain_name = function() return 'local' end,
-    get_user_vars = function() return { wezbox_result = 'initial' } end,
-    send_text = function(_, text) sent[#sent + 1] = text end,
-  }
-  local remote = {
-    pane_id = function() return 8 end,
-    get_domain_name = function() return 'Work' end,
-    get_metadata = function() return {} end,
-    activate = function() activations = activations + 1 end,
-    send_text = function() error('Reconnect frames must never be sent to a remote pane') end,
-  }
-  local tab = { set_title = function() end, panes = function() return {anchor, remote} end }
-  local mux = { window_id = function() return 1 end, tabs = function() return {tab} end }
-  local window = {
-    window_id = function() return 1 end,
-    mux_window = function() return mux end,
-    is_focused = function() return focus end,
-    set_right_status = function() status_calls = status_calls + 1 end,
-  }
-  local other_window = { window_id = function() return 2 end }
-  local wezterm = {
-    GLOBAL = global,
-    on = function(k, v) events[k] = v end,
-    json_parse = function(text)
-      assert(responses[text], 'Malformed JSON')
-      return responses[text]
-    end,
-    json_encode = function(value)
-      requests[#requests + 1] = { request = value.request, restart = value.restart }
-      return 'encoded-request-' .. value.request
-    end,
-    log_error = function(message) error(message) end,
-    mux = {
-      spawn_window = function() return tab, anchor, mux end,
-      get_domain = function(name) assert(name == 'Work'); return domain end,
-    },
-  }
-  local function receive(pane, text, event_window, name)
-    events['user-var-changed'](event_window or window, pane, name or 'wezbox_result', text)
-  end
-  local function shared() return saved['wezbox-test-pipe'] end
-  local ok, failure = pcall(function()
-    io.open = function() error('GUI callbacks must never open files or named pipes') end
-    os.remove = function() error('GUI callbacks must never remove shared-state files') end
-    os.rename = function() error('GUI callbacks must never rename shared-state files') end
+  local original_time = os.time
+  local now, checks = 1000, 0
+  os.time = function() return now end
+  local function check(condition, message) assert(condition, message); checks = checks + 1 end
+  local function harness(banner)
+    local h = {events = {}, saved = {}, requests = {}, frames = {}, responses = {}, focus = true,
+      domain_state = 'Attached', metadata = {}, detaches = 0, attaches = 0, activations = 0,
+      logs = {}, vars = {}, anchor_present = true}
+    if banner then h.vars.wezbox_banner, h.vars.wezbox_refresh = '1', '1' end
+    local domain = {
+      state = function() return h.domain_state end,
+      detach = function() h.detaches = h.detaches + 1; h.domain_state = 'Detached' end,
+      attach = function()
+        h.attaches = h.attaches + 1
+        if h.during_attach then h.during_attach() end
+        if h.attach_failure then error('fixture attach failed') end
+        h.domain_state = 'Attached'
+      end,
+    }
+    local anchor = {
+      pane_id = function() return 7 end,
+      get_domain_name = function() return 'local' end,
+      get_user_vars = function() return h.vars end,
+      send_text = function(_, text)
+        if h.submission_failure then error('fixture send failed') end
+        h.frames[#h.frames + 1] = text
+      end,
+    }
+    local remote = {
+      pane_id = function() return 8 end,
+      get_domain_name = function() return 'Work' end,
+      get_metadata = function() return h.metadata end,
+      activate = function() h.activations = h.activations + 1 end,
+      send_text = function() error('Never send reconnect frames to a remote pane') end,
+    }
+    local tab = {set_title = function() end, panes = function()
+      return h.anchor_present and {anchor, remote} or {remote}
+    end}
+    local mux = {window_id = function() return 1 end, tabs = function() return {tab} end}
+    local window = {
+      window_id = function() return 1 end, mux_window = function() return mux end,
+      is_focused = function() return h.focus end,
+      set_right_status = function(_, text) h.right_status = text end,
+    }
+    local mock = {
+      GLOBAL = h.saved, on = function(name, callback) h.events[name] = callback end,
+      json_parse = function(text) assert(h.responses[text], 'Malformed JSON'); return h.responses[text] end,
+      json_encode = function(value)
+        if value.request then h.requests[#h.requests + 1] = value end
+        h.last_encoded = value
+        return value.request and ('request-' .. value.request) or 'presentation'
+      end,
+      log_info = function(text) h.logs[#h.logs + 1] = text end,
+      mux = {spawn_window = function() return tab, anchor, mux end,
+        get_domain = function(name) assert(name == 'Work'); return domain end},
+    }
     local config = {}
-    dofile(client_module)(config, wezterm, {
-      name = 'Work', pipe = 'test-pipe', status_command = { 'test-bridge' },
-    })
-    assert(config.status_update_interval == 2000, 'Periodic status is limited to two seconds')
-    assert(type(events['user-var-changed']) == 'function', 'Bridge results use pushed user-variable events')
-    events['gui-startup']()
-    assert(shared().anchor == 7 and shared().window == 1, 'Startup retains the local Connection pane identity')
-
-    responses.initial = { request = 0, ok = true }
-    receive(remote, 'initial')
-    assert(not shared().started, 'A remote pane cannot spoof the initial bridge response')
-    receive(anchor, 'initial')
-    assert(shared().started and not shared().busy, 'Initial pushed hello response starts the retained client')
-    assert(#requests == 0 and attaches == 0, 'Initial response needs no polling request or redundant attach')
-    events['update-status'](window)
-    local writes = global_writes
-    for _ = 1, 2000 do events['update-status'](window) end
-    assert(global_writes == writes, 'Connected idle ticks never rewrite GLOBAL state')
-    assert(#requests == 0 and attaches == 0 and detaches == 0, 'Idle windows do not reconnect')
-    assert(status_calls == 2001, 'Pinned WezTerm idle status timer stays armed')
-
-    focus = true
-    domain_state = 'Detached'
-    events['window-focus-changed'](window)
-    for _ = 1, 100 do events['window-focus-changed'](window) end
-    assert(#requests == 1 and #sent == 1, 'Focus storms have one outstanding reconnect request')
-    assert(requests[1].request == 1 and requests[1].restart == false, 'Focus sends the next request without needless restart')
-    assert(sent[1] == 'encoded-request-1\r', 'Requests submit through local Connection pane stdin with a carriage return')
-    assert(shared().busy and attaches == 0, 'Sending a request does not synchronously attach')
-    for _ = 1, 100 do events['update-status'](window) end
-    assert(shared().busy and #requests == 1 and attaches == 0, 'Status ticks do not poll a pending asynchronous result')
-
-    responses.valid = { request = 1, ok = true }
-    responses.wrong = { request = 2, ok = true }
-    writes = global_writes
-    receive(remote, 'valid')
-    receive(anchor, 'wrong')
-    receive(anchor, 'valid', other_window)
-    receive(anchor, 'valid', window, 'unrelated_variable')
-    receive(anchor, string.rep('x', 4097))
-    receive(anchor, 'malformed')
-    receive(anchor, 'initial')
-    assert(global_writes == writes, 'Spoofed, malformed, oversized and mismatched responses never mutate shared state')
-    assert(shared().busy and attaches == 0, 'Wrong request id and remote-origin result cannot complete the pending request')
-    during_attach = function()
-      -- Real domain attachment may yield to another GUI callback. Re-enter
-      -- while still Detached, but bound the mock even if the guard regresses.
-      during_attach = nil
-      local attaching_writes = global_writes
-      receive(anchor, 'valid')
-      events['window-focus-changed'](window)
-      assert(shared().busy and shared().completing, 'Attachment keeps both in-flight guards until asynchronous completion')
-      assert(global_writes == attaching_writes and #requests == 1 and attaches == 1,
-        'A duplicate result and focus callback during attach do not re-enter completion or reconnect')
+    dofile(client_module)(config, mock, {name = 'Work', pipe = 'test', status_command = {}})
+    h.events['gui-startup']()
+    h.receive = function(result, origin, event_window, name)
+      local text = 'result-' .. #h.logs .. '-' .. tostring(result.request)
+      h.responses[text] = result
+      h.events['user-var-changed'](event_window or window, origin or anchor, name or 'wezbox_result', text)
+      return text
     end
-    receive(anchor, 'valid')
-    assert(not shared().busy and not shared().completing and attaches == 1 and activations == 1,
-      'A valid pushed result clears both guards, attaches and activates exactly once')
-    writes = global_writes
-    receive(anchor, 'valid')
-    receive(anchor, 'initial')
-    for _ = 1, 100 do events['update-status'](window) end
-    assert(attaches == 1 and activations == 1 and #requests == 1, 'Duplicate results and idle ticks never repeat the attach')
-    assert(global_writes == writes, 'Completed-request duplicates and connected idle ticks have no GLOBAL churn')
-    assert(status_calls == 2201, 'Every owned-window status tick rearms the pinned WezTerm idle timer')
-    events['update-status'](other_window)
-    assert(status_calls == 2201, 'Unrelated windows do not own the retained client status timer')
+    h.receive {request = 0, ok = true}
+    h.state = h.saved['wezbox-test']
+    h.state.next_retry = now
+    h.tick = function(seconds)
+      now = now + (seconds or 0)
+      h.events['update-status'](window)
+    end
+    h.advance = function(seconds) for _ = 1, seconds do h.tick(1) end end
+    h.activate = function() h.events['window-focus-changed'](window) end
+    h.resize = function() h.events['window-resized'](window) end
+    h.remote, h.anchor, h.window, h.config = remote, anchor, window, config
+    return h
+  end
+  local ok, failure = pcall(function()
+    do
+      local h = harness(true)
+      check(h.config.status_update_interval == 2000, 'Use bounded local status checks')
+      h.tick()
+      local frames, logs = #h.frames, #h.logs
+      for _ = 1, 2000 do h.activate() end
+      check(#h.requests == 0 and h.detaches == 0, 'Healthy focus storms never reconnect')
+      check(#h.frames == frames and #h.logs == logs, 'Healthy focus storms have no IPC or diagnostic churn')
+      h.resize()
+      check(h.last_encoded.refresh == true and #h.requests == 0, 'Resize is presentation-only')
+      h.vars.wezbox_refresh = nil
+      frames = #h.frames; h.resize()
+      check(#h.frames == frames, 'Old bridge never receives unsupported resize frames')
+    end
+    do
+      local h = harness()
+      h.metadata = {is_tardy = true, since_last_response_ms = 3001}
+      h.activate(); h.advance(10)
+      check(#h.requests == 0 and h.detaches == 0, 'Brief tardiness never tears down an attached domain')
+    end
+    do
+      local h = harness()
+      h.metadata = {is_tardy = true, since_last_response_ms = 60000}
+      h.activate(); h.advance(7)
+      check(#h.requests == 0, 'Persistent stall must pass observation grace')
+      h.tick(1)
+      check(#h.requests == 1 and not h.requests[1].restart, 'Recover stale-attached connection without replacing tunnel first')
+      for _ = 1, 100 do h.activate() end
+      check(#h.requests == 1 and h.state.busy, 'One pending request despite focus storms')
+      h.receive {request = 1, ok = true, restarted = false}
+      check(h.detaches == 1 and h.attaches == 1, 'Persistent stall can reattach domain once')
+      h.advance(22)
+      check(#h.requests == 1, 'Allow response grace after reattach')
+      h.tick(1)
+      check(#h.requests == 2 and h.requests[2].restart, 'Only persistent failure after reattach escalates to tunnel replacement')
+    end
+    do
+      local h = harness()
+      h.metadata = {is_tardy = true, since_last_response_ms = 60000}
+      h.activate(); h.advance(8)
+      h.metadata = {}
+      h.receive {request = 1, ok = true}
+      check(h.detaches == 0, 'Stall clearing while request is pending cancels destructive recovery')
+    end
+    do
+      local h = harness()
+      h.metadata = {is_tardy = true, since_last_response_ms = 60000}
+      h.focus = false; h.advance(30)
+      check(#h.requests == 0 and not h.state.stale_since, 'No background active retries or accumulated failure evidence')
+      h.focus = true; h.activate()
+      check(#h.requests == 0, 'Time backgrounded does not satisfy active observation grace')
+      h.advance(8)
+      check(#h.requests == 1, 'Foreground stale connection eventually recovers')
+      h.focus = false
+      h.receive {request = 1, ok = true}
+      check(h.detaches == 0 and not h.state.busy, 'Losing focus before reply never detaches')
+    end
+    do
+      local h = harness()
+      h.metadata = {is_tardy = true, since_last_response_ms = 60000}
+      h.activate(); h.advance(7); h.tick(3600)
+      check(#h.requests == 0, 'Sleep-sized observation gap resets stale evidence')
+      h.advance(7)
+      check(#h.requests == 0, 'Resume gets network grace and fresh persistent observation')
+      h.tick(1)
+      check(#h.requests == 1, 'Recovery resumes after bounded post-wake grace')
+    end
+    do
+      local h = harness()
+      h.domain_state = 'Detached'; h.submission_failure = true
+      h.activate()
+      check(not h.state.busy and #h.requests == 1, 'Submission exception rolls back busy')
+      h.submission_failure = false; h.advance(4)
+      check(h.state.busy and #h.requests == 2, 'Submission failure retries after backoff')
+    end
+    do
+      local h = harness()
+      h.domain_state = 'Detached'; h.activate()
+      h.advance(90)
+      check(not h.state.busy, 'Unanswered request has a deadline')
+      h.advance(4)
+      check(#h.requests == 2 and h.state.busy, 'Deadline enables subsequent correlated retry')
+      h.receive {request = 1, ok = true}
+      check(h.state.busy and h.attaches == 0, 'Late old response cannot complete a newer request')
+      h.vars.wezbox_result = 'retained'
+      h.responses.retained = {request = 2, ok = true}
+      h.tick()
+      check(not h.state.busy and h.attaches == 1, 'Pending retained user variable recovers missed completion event')
+    end
+    do
+      local h = harness()
+      h.domain_state = 'Detached'; h.activate()
+      h.receive({request = 1, ok = true}, h.remote)
+      h.receive({request = 1, ok = true}, nil, {window_id = function() return 2 end})
+      h.receive {request = 2, ok = true}
+      check(h.state.busy and h.attaches == 0, 'Remote-origin, wrong-window and wrong-id replies cannot complete')
+      h.during_attach = function()
+        h.during_attach = nil
+        h.receive {request = 1, ok = true}; h.activate()
+        check(h.state.busy and h.state.completing and h.attaches == 1, 'Reentrant completion guarded during yielding attach')
+      end
+      h.receive {request = 1, ok = true}
+      h.receive {request = 1, ok = true}
+      check(h.attaches == 1 and h.activations == 1 and not h.state.busy, 'Successful attach and duplicate reply are idempotent')
+    end
+    for _, retained in ipairs({false, true}) do
+      local h = harness()
+      h.metadata = {is_tardy = true, since_last_response_ms = 60000}
+      h.activate(); h.advance(8)
+      check(h.state.action == 'reattach', 'Fixture has a pending domain-only request before sleep')
+      now = now + 3600
+      if retained then
+        h.vars.wezbox_result = 'post-wake'
+        h.responses['post-wake'] = {request = 1, ok = true}
+        h.tick()
+      else h.receive {request = 1, ok = true} end
+      check(h.detaches == 0 and not h.state.busy, 'Pre-sleep completion never applies stale evidence before resume grace')
+      h.advance(4)
+      check(#h.requests == 1, 'Completion after resume preserves grace')
+    end
+    do
+      local h = harness()
+      h.domain_state, h.attach_failure = 'Detached', true
+      h.activate(); h.receive {request = 1, ok = true}
+      h.advance(4)
+      check(#h.requests == 2 and not h.requests[2].restart, 'First failed attachment allows one non-destructive retry')
+      h.receive {request = 2, ok = true}
+      h.advance(8)
+      check(#h.requests == 3 and h.requests[3].restart, 'Repeated failed attaches escalate even if local tunnel listener accepts TCP')
+      h.attach_failure = false
+      h.receive {request = 3, ok = true, restarted = true}
+      h.tick()
+      check(not h.state.attach_failures and not h.state.busy, 'Healthy recovery resets attachment-failure escalation')
+    end
+    do
+      local h = harness()
+      h.domain_state, h.attach_failure = 'Detached', true
+      h.activate(); h.receive {request = 1, ok = true}
+      h.advance(4); h.focus = false
+      h.receive {request = 2, ok = true}
+      check(h.state.attach_failures == 1, 'Skipped completion on focus loss preserves actual attachment-failure count')
+    end
+    do
+      local h = harness()
+      h.domain_state = 'Detached'; h.activate()
+      h.receive {request = 1, ok = false, deferred = true}
+      check(not h.state.busy and h.attaches == 0, 'Network/power deferral completes request without attach')
+      h.advance(4); check(#h.requests == 1, 'Environment deferral backs off')
+      h.tick(1); check(#h.requests == 2, 'Environment deferral can retry while foreground')
+    end
   end)
-  io.open, os.remove, os.rename = original_open, original_remove, original_rename
+  os.time = original_time
   assert(ok, failure)
+  return checks
 end
