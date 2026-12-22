@@ -127,7 +127,7 @@ so placing those files together would repeatedly reload the GUI configuration.
 
 Healthy focus changes do not probe or replace the tunnel. A focused connection
 must remain tardy for multiple observations before domain-only reattachment;
-only a continued stall or repeated failed attachments requests tunnel replacement.
+only a continued stall or a real failed mux attachment requests tunnel replacement.
 Submission failures and unanswered IPC requests have bounded retries. Responses
 from before a suspend-sized observation gap cannot apply stale failure evidence.
 The helper defers recovery when the network is unavailable, during suspend, and

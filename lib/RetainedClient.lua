@@ -112,7 +112,9 @@ return function(config, wezterm, options)
       end
       return
     end
-    local action = (value.attach_failures or 0) >= 2 and 'restart' or 'attach'
+    -- A real mux attachment already waits through the transport timeout. Once
+    -- that fails, repeating the same attach adds a minute without new evidence.
+    local action = (value.attach_failures or 0) >= 1 and 'restart' or 'attach'
     if condition == 'stale' then
       if not value.stale_since then
         value.stale_since = now; save(value); return

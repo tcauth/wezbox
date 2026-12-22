@@ -6,7 +6,7 @@ return function(client_module)
   local function harness(banner)
     local h = {events = {}, saved = {}, requests = {}, frames = {}, responses = {}, focus = true,
       domain_state = 'Attached', metadata = {}, detaches = 0, attaches = 0, activations = 0,
-      logs = {}, vars = {}, anchor_present = true}
+      logs = {}, vars = {}, anchor_present = true, has_remote = true}
     if banner then h.vars.wezbox_banner, h.vars.wezbox_refresh = '1', '1' end
     local domain = {
       state = function() return h.domain_state end,
@@ -35,7 +35,10 @@ return function(client_module)
       send_text = function() error('Never send reconnect frames to a remote pane') end,
     }
     local tab = {set_title = function() end, panes = function()
-      return h.anchor_present and {anchor, remote} or {remote}
+      local panes = {}
+      if h.anchor_present then panes[#panes + 1] = anchor end
+      if h.has_remote then panes[#panes + 1] = remote end
+      return panes
     end}
     local mux = {window_id = function() return 1 end, tabs = function() return {tab} end}
     local window = {
@@ -212,14 +215,14 @@ return function(client_module)
     end
     do
       local h = harness()
-      h.domain_state, h.attach_failure = 'Detached', true
+      h.domain_state, h.attach_failure, h.has_remote = 'Detached', true, false
       h.activate(); h.receive {request = 1, ok = true}
       h.advance(4)
-      check(#h.requests == 2 and not h.requests[2].restart, 'First failed attachment allows one non-destructive retry')
-      h.receive {request = 2, ok = true}
+      check(#h.requests == 2 and h.requests[2].restart, 'Real failed attachment escalates after backoff even if local listener accepts TCP')
+      h.receive {request = 2, ok = false}
       h.advance(8)
-      check(#h.requests == 3 and h.requests[3].restart, 'Repeated failed attaches escalate even if local tunnel listener accepts TCP')
-      h.attach_failure = false
+      check(#h.requests == 3 and h.requests[3].restart, 'Helper failure preserves tunnel replacement intent')
+      h.attach_failure, h.has_remote = false, true
       h.receive {request = 3, ok = true, restarted = true}
       h.tick()
       check(not h.state.attach_failures and not h.state.busy, 'Healthy recovery resets attachment-failure escalation')
