@@ -1,7 +1,8 @@
 # Wezbox
 
 A private, persistent PowerShell terminal on your Windows DevBox, opened from
-WezTerm on your Windows laptop. No RDP or SSH server needed.
+WezTerm on your Windows laptop or MacBook. Mac clients use Kettlebridge phone
+approval. No RDP or SSH server needed.
 
 ```text
 Laptop WezTerm -- mutual TLS over Dev Tunnel --> headless WezTerm mux --> PowerShell 7
@@ -11,11 +12,14 @@ Laptop WezTerm -- mutual TLS over Dev Tunnel --> headless WezTerm mux --> PowerS
 
 The pinned `v0.1.0` preview supports Windows x64 on both machines. The current
 source also supports Windows ARM64 **laptops**, using the same pinned x64 WezTerm
-under Windows x64 emulation (not an ARM64-native WezTerm build). DevBox hosts remain
+under Windows x64 emulation (not an ARM64-native WezTerm build), and experimental
+Intel/Apple Silicon **Mac clients** through Kettlebridge. DevBox hosts remain
 Windows x64 only. Run setup in PowerShell as your normal user, not an administrator.
 
-The retained-window/reconnection update is currently on `main`. To install it,
-use a source checkout of `main` and run `setup-laptop.ps1`; the pinned `v0.1.0`
+Retained-window reconnection, Kettlebridge, macOS support and headless exec require
+current source, not the pinned `v0.1.0` preview. Use a current source checkout and
+`setup-laptop.ps1` for these features. MacBook users should start with the
+[macOS client instructions](#experimental-macos-laptop-client); the Windows
 bootstrap commands below still install the original preview.
 
 **DevBox:**
@@ -87,6 +91,20 @@ the tunnel and reattach to the existing remote shells in that same window.
 Failed recovery retries with backoff while the window is focused; inactive
 windows do not restart their tunnels. Closing the connector is still an explicit
 disconnect; reopen it with `wezbox Work`.
+A mux attach failure makes the next retry replace the client tunnel, even if its
+process and local listening port still look healthy. An attached domain marked
+tardy, with no response for more than 15 seconds, also schedules recovery while focused.
+These checks use the actual attach result and in-memory pane metadata: no extra
+TLS probes or healthy-idle reconnect traffic, and no restart of the remote mux.
+
+The Connection tab shows one top-of-pane banner: **WAITING**, **CONNECTING**,
+**RETRYING**, **READY**, or **OFFLINE**. It redraws in place when state or window
+size changes rather than appending timestamped checks, retries, or JSON frames.
+READY means the remote domain has attached, not merely that the tunnel answered.
+Detailed reconnect failures remain in WezTerm's diagnostic log. The renderer is
+local to this pane; it does not change retry/backoff, tunnel authentication, TLS,
+or the remote shell lifetime. After a runtime update, use a fresh connector/window
+to load the new bridge; existing windows can retain their loaded version.
 
 The persistent helper waits on C# named-pipe/process events rather than polling
 files. A random, current-user-only Windows named pipe carries bounded JSON
@@ -105,7 +123,7 @@ Generated GUI configuration lives in `profiles\NAME\gui\`, separate from mutable
 IPC and tunnel logs: the pinned WezTerm watches its config's parent directory,
 so placing those files together would repeatedly reload the GUI configuration.
 
-### Power-aware recovery and diagnostics (local repair)
+### Power-aware recovery and diagnostics
 
 Healthy focus changes do not probe or replace the tunnel. A focused connection
 must remain tardy for multiple observations before domain-only reattachment;
@@ -214,7 +232,8 @@ Tunnel CLI: no Node, Python, OpenSSL, Git, QR service or browser CDN. The unmodi
 are in `lib/kettlebridge-qr*`.
 
 Tests: `pwsh -NoProfile -File tests/Kettlebridge.Tests.ps1` runs logic-only checks.
-Add `-OsContracts` for task-owned crypto/ACL/loopback/fake-CLI/stdin contracts, and
+Add `-OsContracts` for task-owned crypto/permissions/loopback/fake-CLI/stdin
+contracts on Windows or macOS. On Windows, add
 `-WeztermDirectory <isolated-pinned-tools>` for headless CSR-leaf mTLS contracts
 (no GUI, account or real tunnel). Two-machine/actual-phone acceptance is a separate
 opt-in gate; isolated tests do not establish that live end-to-end result.
@@ -225,6 +244,73 @@ Setup never initiates interactive authentication. If needed, explicitly run
 privately, the error gives its executable path. Follow your organization's
 authentication policy; device-code login is not required.
 
+### Experimental macOS laptop client
+
+The source checkout supports Kettlebridge-approved connections from Intel and
+Apple Silicon Macs to the existing Windows DevBox. The Windows host and broker
+protocol are unchanged. Mac legacy pairing and DevBox hosting are not supported.
+This is experimental source functionality, not a claim that real Mac/phone/GUI
+acceptance has passed. The pinned `v0.1.0` bootstrap does not include it.
+
+Install PowerShell 7.4+, the trusted macOS WezTerm
+**20240203-110809-5046fc22** app, and Microsoft's Dev Tunnel CLI first. Put WezTerm
+in `/Applications/WezTerm.app` or `~/Applications/WezTerm.app`, or expose its
+`wezterm` and `wezterm-gui` binaries on PATH. Expose `devtunnel` on PATH too. Setup
+checks the exact CLI/GUI WezTerm versions; it does not download, checksum-verify,
+replace or update these user-installed Mac applications.
+
+Get current source (or use your reviewed source checkout), then substitute your
+existing target and trusted broker:
+
+```sh
+git clone https://github.com/tcauth/wezbox.git
+cd wezbox
+pwsh -NoProfile -File ./setup-laptop.ps1 -Kettlebridge -Name Work -Broker https://TRUSTED-BROKER -NoConnect
+export PATH="$HOME/Library/Application Support/Wezbox/bin:$PATH"
+wezbox list --kettlebridge
+wezbox Work --kettlebridge
+```
+
+`Work` is the broker's registered target name. If that target is named `laptop`,
+use `-Name laptop` during setup and `wezbox laptop --kettlebridge` to connect.
+`laptop` is not a subcommand, and macOS connections always require the explicit
+`--kettlebridge` flag. No pairing archive or client-side owner login is needed.
+
+Approve on the already trusted phone and compare the code. `-NoConnect` is
+optional: omit it to connect immediately after setup. To disconnect without
+stopping the remote shells, close the connector or run:
+
+```sh
+wezbox stop Work --kettlebridge
+```
+
+The default local root is `~/Library/Application Support/Wezbox`; `-InstallRoot`
+overrides it. Private directories use mode `0700` and generated private text/JSON
+files use `0600`. Setup creates an owner-executable POSIX launcher and prints a
+PATH instruction; it never edits shell startup files. With `-NoConnect`, setup
+creates only runtime/nonsecret metadata: no approval, login, keys, certificates,
+tunnel or broker request.
+
+Mac connections use a dedicated worker session and a reciprocal guardian before
+starting tools. A short private `/tmp/wezbox-<random>/` directory contains
+current-user-only control sockets, independently of long macOS TMPDIR paths.
+The Connection-pane helper monitors its owner separately because PTYs create a
+new session. Native pipe peer PID, process creation identity, actual GUI parent
+and GUI socket peer checks bind the bridge; native AppKit foreground checks
+supplement the retained Lua window-focus guards. No Accessibility/AppleEvent
+permission or permissive foreground/IPC fallback is requested.
+
+This supervision covers the expected pinned GUI/tunnel topology and separately
+monitored status helper. It is **not kernel-enforced Job Object containment**:
+simultaneously killing both supervisors, or an unexpected persistent descendant
+that deliberately detaches into an unmonitored session, is outside that guarantee.
+Cleanup is nonrecursive and limited to the owned sockets/empty runtime directory;
+a crash before guardian readiness can leave an empty private directory.
+
+See [the MacBook test checklist](docs/macos-testing.md) for isolated contracts,
+real GUI/phone acceptance and safe diagnostics. CI runs native Mac contracts
+without a real broker or phone; fixture success is not end-to-end acceptance.
+
 ### Noninteractive options
 
 Use PowerShell 7.4+ when supplying a SecureString password programmatically:
@@ -234,24 +320,62 @@ Use PowerShell 7.4+ when supplying a SecureString password programmatically:
 .\setup-laptop.ps1 -Name Work -PairingFile "$HOME\Downloads\Work.wezbox" -NoConnect
 ```
 
-`-InstallRoot` defaults to `%LOCALAPPDATA%\Wezbox`.
-The laptop alias may differ from the DevBox name. Each connection has its own
-certificates, profile and logs. A loopback-only, byte-transparent forwarder keeps
+On Windows, `-InstallRoot` defaults to `%LOCALAPPDATA%\Wezbox`; on macOS, it
+is `~/Library/Application Support/Wezbox`. A legacy pairing alias may differ from
+the DevBox name; a Kettlebridge name identifies the registered broker target.
+Each connection has its own certificates, profile and logs. A loopback-only,
+byte-transparent forwarder keeps
 the GUI's address stable when a restarted tunnel chooses a different local port.
 TLS remains end-to-end; certificate and hostname verification are unchanged,
 and established forwarding connections have no idle timeout.
+
+## Headless remote commands (Windows)
+
+Current source installs `wezbox exec` for **Windows clients and Windows hosts**;
+no WezTerm GUI process/window is required or launched. Existing Windows/macOS GUI
+connections are unchanged. Use an existing authorized laptop profile:
+
+```powershell
+wezbox exec --help
+wezbox exec Work -- pwsh.exe -NoProfile -Command "Get-Date"
+wezbox exec Work --kettlebridge -- whoami.exe
+```
+
+Exec uses the private Dev Tunnel and verified mTLS through a custom .NET bridge
+to the pinned CLI. A remote runner captures separate stdout/stderr bytes, native
+exit status and a durable receipt; it does not scrape the child's screen. Stdin
+is EOF, output is buffered (default combined cap 1 MiB), and no cross-stream
+ordering is promised. `--json` returns stdout/stderr as base64 byte strings.
+Kettlebridge prints approval/QR-page links for manual opening, without launching
+a browser. Legacy profiles use their existing Dev Tunnel login.
+
+The installed Windows command dispatches through `WezboxCommand.ps1`; its `.cmd`
+launcher retains Windows quoting limitations. For exact argv, invoke installed
+`lib\Exec.ps1` via `pwsh -NoProfile -File` with an argument array. Use
+`--remote-pwsh` with an absolute host PowerShell 7 path if it is absent from PATH.
+After a timeout/disconnect, the command **may have run**: retain its ID and query
+`wezbox exec Work --status ID --json` in the same auth mode; never blindly retry
+under a new ID. Exec isolates its workspace/certificates from the GUI connector.
+
+See [headless exec usage, limits and receipts](docs/headless-exec.md) and the
+[bundled agent skill](skills/wezbox-exec/SKILL.md). Setup includes the skill under
+`<InstallRoot>\skills\wezbox-exec`; manual discovery-copy instructions are in the
+guide, with no global skill/settings changes performed automatically.
 
 ## What setup changes
 
 - DevBox: installs headless WezTerm only, binds mux to `127.0.0.1`, creates a
   new owner-only tunnel exposing one mux port, and registers limited-privilege
   interactive-user login tasks for mux, tunnel and a two-minute health check.
-- Laptop: installs an isolated, matching portable WezTerm GUI and adds the
-  `wezbox` command to the current user's PATH. Existing WezTerm config, domains
-  and installation are not overwritten. Wezbox uses its own window/config.
-- Both: writes only to the chosen install root, apart from the DevBox's scheduled
-  tasks and the user's PATH. Downloads are checksum-verified (PowerShell/WezTerm)
-  or Authenticode-verified (new Dev Tunnel CLI downloads).
+- Windows laptop: installs an isolated, matching portable WezTerm GUI and adds
+  the `wezbox` command to the current user's PATH.
+- Mac laptop: reuses trusted preinstalled applications, creates a private POSIX
+  launcher and prints a PATH instruction without editing shell startup files.
+- Existing WezTerm config, domains and installations are not overwritten. Wezbox
+  uses its own window/config.
+- Setup writes only to the chosen install root, apart from the Windows DevBox's
+  scheduled tasks and Windows user's PATH. Windows downloads are checksum-verified
+  (PowerShell/WezTerm) or Authenticode-verified (new Dev Tunnel CLI downloads).
 
 Rerunning setup preserves existing certificates and live host tasks. A conflicting
 name or port fails instead of replacing another connection. The host health check
@@ -267,13 +391,16 @@ salt/nonce); it includes only the client private key/certificate, public CA and
 connection metadata, **never the CA/server private keys or account tokens**.
 Treat it as a credential and delete unneeded copies after pairing.
 
-Private directories grant access only to the current user, SYSTEM and local
-Administrators. Client certificates expire after two years; certificate rotation
-is not implemented in this first version. Reconnection never opens a login
-browser or bypasses authentication; expired authentication remains visible in
-the connector's recovery warning while the window stays open.
-Use a new profile to replace a connection, and explicitly delete the old tunnel
-to revoke it. Do not publish profiles, pairing files or private keys.
+On Windows, private directories grant access only to the current user, SYSTEM
+and local Administrators. On macOS, private directories use mode `0700` and
+private generated files use `0600`. Legacy client certificates expire after two
+years; legacy certificate rotation is not implemented. Legacy reconnection never
+opens a login browser or bypasses authentication; expired authentication remains
+visible in the connector's recovery warning while the window stays open.
+Kettlebridge credentials instead follow the bounded grant lifetime and explicit
+phone-reapproval behavior described above, without owner-login fallback.
+Use a new profile to replace a legacy connection, and explicitly delete the old
+tunnel to revoke it. Do not publish profiles, pairing files or private keys.
 
 DevBox tasks start **after the user logs into Windows**, not before first login
 after reboot. No automatic Windows login, firewall opening or elevated service is
@@ -283,7 +410,19 @@ GUI and mux use the same pinned WezTerm release to avoid codec mismatches.
 
 ## Remove
 
-First stop laptop connectors with `wezbox stop NAME`. On the DevBox, inspect
+First stop the local connector with `wezbox stop NAME --kettlebridge` for
+Kettlebridge, or `wezbox stop NAME` for legacy pairing. Disconnecting the client
+does not stop remote shells.
+
+For Mac client removal, inspect the chosen install root (default
+`~/Library/Application Support/Wezbox`) and remove only the intended
+`profiles/NAME/kettlebridge` subtree after its connector exits. Remove the entire
+installation and its shell PATH entry only when no profiles are needed. Do not
+remove shared applications, other WezTerm configuration, or Windows host resources
+as part of local client removal. Removing local credentials does not revoke an
+already-issued grant or the trusted phone's broker session.
+
+Windows host removal is separate: on the DevBox, inspect
 `profiles\NAME\profile.json` under the install root for its exact `taskPrefix`
 and `tunnelId`. Stop and unregister only its `-Health`, `-Tunnel`, and `-Mux`
 tasks, then explicitly delete that tunnel with `devtunnel delete TUNNEL_ID`.
@@ -304,8 +443,11 @@ manual smoke test on your actual DevBox and laptop.
 
 The optional `tests\Reconnect.Tests.ps1` exercises a real isolated GUI and TLS
 mux, retains its window beyond the 60-second client timeout, then checks recovery
-after a foreground-state transition. It controls the foreground adapter because
-Windows can deny synthetic activation; it never uses your real tunnels.
+after a foreground-state transition. It also keeps a fake tunnel process and
+its TCP listener alive while dropping mux bytes, then verifies automatic recovery
+in the same focused window with the original shell transcript and mux process.
+It controls the foreground adapter because Windows can deny synthetic activation;
+it never uses your real tunnels.
 Add `-Kettlebridge` to exercise the real native token-stdin/forwarder/GUI/mTLS path
 while the fake CLI is explicitly logged out. That isolated mode substitutes only
 the approval/service boundary and verifies healthy-session expiry preservation,

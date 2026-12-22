@@ -176,6 +176,7 @@ return function(config, wezterm, options)
     value.ignore_completion = nil
     save(value)
     local outcome = result.inactive and 'inactive' or (result.deferred and 'deferred' or 'ok')
+    local attach_failed = false
     local ok = pcall(function()
       if ignored or result.inactive or result.deferred or (value.request > 0 and not focused(window)) then return end
       if not result.ok then error('Connection helper rejected the request') end
@@ -189,7 +190,10 @@ return function(config, wezterm, options)
         domain:detach()
       end
       if domain:state() == 'Detached' then
+        -- Do not count later spawn/activation failures as transport failures.
+        attach_failed = true
         domain:attach(mux_window)
+        attach_failed = false
         local panes = remote_panes(mux_window)
         if #panes == 0 then
           local _, remote = mux_window:spawn_tab { domain = { DomainName = options.name } }
@@ -199,7 +203,7 @@ return function(config, wezterm, options)
         value = state(); value.reattached_at = os.time(); value.stale_since = os.time(); save(value)
       end
     end)
-    if not ok then failed(window, result.ok and 'attach' or 'helper'); return end
+    if not ok then failed(window, attach_failed and 'attach' or (result.ok and 'completion' or 'helper')); return end
     value = state()
     value.busy, value.completing, value.deadline, value.action = false, false, nil, nil
     value.backoff = 2

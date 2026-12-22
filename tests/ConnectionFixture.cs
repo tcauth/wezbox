@@ -65,6 +65,22 @@ public sealed class WezboxTestReadLock : IDisposable
 
 public static class WezboxFakeTunnel
 {
+    private static void Copy(Stream source, Stream destination)
+    {
+        byte[] buffer = new byte[16384];
+        string stallFile = Environment.GetEnvironmentVariable("WEZBOX_TEST_STALL_FILE");
+        string identity = System.Diagnostics.Process.GetCurrentProcess().Id.ToString();
+        int count;
+        while ((count = source.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            // Drop bytes without exiting or closing the listener. Only the PID
+            // named by this task-owned sentinel stalls; a replacement is healthy.
+            if (!string.IsNullOrEmpty(stallFile) && File.Exists(stallFile) &&
+                File.ReadAllText(stallFile) == identity) continue;
+            destination.Write(buffer, 0, count);
+        }
+    }
+
     public static int Main(string[] args)
     {
         if (Array.IndexOf(args, "start") >= 0)
@@ -114,13 +130,13 @@ public static class WezboxFakeTunnel
                         NetworkStream outgoing = upstream.GetStream();
                         new Thread(() =>
                         {
-                            try { outgoing.CopyTo(incoming); }
+                            try { Copy(outgoing, incoming); }
                             catch (IOException) { }
                             catch (ObjectDisposedException) { }
                             catch (InvalidOperationException) { }
                             client.Close();
                         }) { IsBackground = true }.Start();
-                        incoming.CopyTo(outgoing);
+                        Copy(incoming, outgoing);
                     }
                     catch (SocketException) { }
                     catch (IOException) { }

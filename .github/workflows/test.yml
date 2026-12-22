@@ -16,3 +16,51 @@ jobs:
           .\tests\Run-Tests.ps1
           .\tests\ClientLifecycle.Tests.ps1
           .\tests\RecoveryDiagnostics.Tests.ps1
+      - name: Test headless command contracts
+        shell: pwsh
+        run: |
+          ./tests/Exec.Tests.ps1
+          ./tests/ExecRunner.Tests.ps1
+      - name: Test headless exec with pinned binaries
+        shell: pwsh
+        run: |
+          $pin = (Get-Content ./dependencies.json -Raw | ConvertFrom-Json).wezterm
+          $archive = Join-Path $env:RUNNER_TEMP 'wezterm.zip'
+          Invoke-WebRequest "https://github.com/wezterm/wezterm/releases/download/$($pin.version)/WezTerm-windows-$($pin.version).zip" -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ine $pin.sha256) { throw 'WezTerm archive checksum mismatch' }
+          $tools = Join-Path $env:RUNNER_TEMP 'wezterm-exec'
+          Expand-Archive $archive $tools
+          $cli = @(Get-ChildItem $tools -Filter wezterm.exe -Recurse)
+          if ($cli.Count -ne 1) { throw 'Unexpected WezTerm archive layout' }
+          ./tests/Exec.Tests.ps1 -WeztermDirectory $cli[0].DirectoryName
+          # Includes retained-client Lua regressions in the pinned Lua runtime.
+          ./tests/Run-Tests.ps1 -WeztermDirectory $cli[0].DirectoryName
+      - name: Test client platform and peer contracts
+        shell: pwsh
+        run: |
+          ./tests/Platform.Tests.ps1
+          ./tests/Peer.Tests.ps1
+          ./tests/NativeIdentity.Tests.ps1
+          ./tests/MacProcess.Tests.ps1 -CompilationOnly
+      - name: Test Kettlebridge OS contracts
+        shell: pwsh
+        run: ./tests/Kettlebridge.Tests.ps1 -OsContracts
+  macos-client:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15-intel, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test isolated Mac client contracts
+        shell: pwsh
+        run: |
+          ./tests/Platform.Tests.ps1
+          ./tests/Peer.Tests.ps1
+          ./tests/NativeIdentity.Tests.ps1
+          ./tests/MacProcess.Tests.ps1
+      - name: Test Kettlebridge OS contracts
+        shell: pwsh
+        run: ./tests/Kettlebridge.Tests.ps1 -OsContracts

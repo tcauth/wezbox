@@ -43,8 +43,17 @@ return function(client_module)
       is_focused = function() return h.focus end,
       set_right_status = function(_, text) h.right_status = text end,
     }
+    local function copy(value)
+      if not value then return nil end
+      local result = {}; for k, v in pairs(value) do result[k] = v end; return result
+    end
+    local global = setmetatable({}, {
+      -- Match WezTerm GLOBAL's value-copy semantics across yielding callbacks.
+      __index = function(_, k) return copy(h.saved[k]) end,
+      __newindex = function(_, k, value) h.saved[k] = copy(value) end,
+    })
     local mock = {
-      GLOBAL = h.saved, on = function(name, callback) h.events[name] = callback end,
+      GLOBAL = global, on = function(name, callback) h.events[name] = callback end,
       json_parse = function(text) assert(h.responses[text], 'Malformed JSON'); return h.responses[text] end,
       json_encode = function(value)
         if value.request then h.requests[#h.requests + 1] = value end
@@ -65,7 +74,10 @@ return function(client_module)
       return text
     end
     h.receive {request = 0, ok = true}
-    h.state = h.saved['wezbox-test']
+    h.state = setmetatable({}, {
+      __index = function(_, k) return h.saved['wezbox-test'][k] end,
+      __newindex = function(_, k, value) h.saved['wezbox-test'][k] = value end,
+    })
     h.state.next_retry = now
     h.tick = function(seconds)
       now = now + (seconds or 0)

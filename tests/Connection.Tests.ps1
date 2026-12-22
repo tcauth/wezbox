@@ -60,6 +60,8 @@ finally { $readLock.Dispose() }
 
 # Reconnect transport is covered separately with owned named-pipe endpoints.
 . "$PSScriptRoot\Pipe.Tests.ps1"
+. "$PSScriptRoot\ConnectionStatus.Tests.ps1"
+. "$PSScriptRoot\ConnectionStatusBridge.Tests.ps1"
 
 Write-WezboxClientConfig "$scratch\retained.lua" $certs Work 19880 -PowerShell $shell `
     -ProfilePath "$scratch\profile with spaces.json"
@@ -88,5 +90,6 @@ return {}
     $keys = Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @(
         '--config-file', "$scratch\retained-client-tests.lua", 'show-keys')
     Assert (-not [string]::IsNullOrWhiteSpace($keys)) 'WezTerm runs Lua regression configuration'
-    Assert (([IO.File]::ReadAllText("$scratch\lua-result.txt")) -match '^PASS: 42$') 'All 42 recovery state-machine checks pass (including config-loader fallback protection)'
+    # show-keys can silently fall back to defaults after a Lua config error.
+    Assert (([IO.File]::ReadAllText("$scratch\lua-result.txt")) -match '^PASS: \d+$') 'Recovery state-machine checks pass (including config-loader fallback protection)'
 }

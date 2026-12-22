@@ -14,7 +14,7 @@ function Assert-WezboxName {
 
 function Write-WezboxText {
     param([string]$Path, [string]$Text)
-    [IO.File]::WriteAllText($Path, $Text, [Text.UTF8Encoding]::new($false))
+    Write-WezboxPlatformText $Path $Text
 }
 
 function Read-WezboxSharedText {
@@ -46,22 +46,7 @@ function Read-WezboxClientState {
 
 function Protect-WezboxDirectory {
     param([string]$Path)
-    if (Test-Path $Path) {
-        if ((Get-Item $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            throw "Refusing a reparse-point directory: $Path"
-        }
-    }
-    [IO.Directory]::CreateDirectory($Path) | Out-Null
-    $acl = [Security.AccessControl.DirectorySecurity]::new()
-    $acl.SetAccessRuleProtection($true, $false)
-    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
-    $acl.SetOwner($sid)
-    foreach ($identity in @($sid, [Security.Principal.SecurityIdentifier]::new('S-1-5-18'),
-            [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))) {
-        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-            $identity, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
-    }
-    [IO.FileSystemAclExtensions]::SetAccessControl([IO.DirectoryInfo]::new($Path), $acl)
+    Protect-WezboxPlatformDirectory $Path
 }
 
 function ConvertTo-WezboxLuaString {
@@ -92,9 +77,54 @@ function Invoke-WezboxNative {
     finally { $process.Dispose() }
 }
 
+function Get-WezboxMacLaptopTools {
+    param([string]$Version, [string[]]$WeztermDirectories, [string]$Devtunnel)
+    if (-not $WeztermDirectories) {
+        $command = Get-Command wezterm -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        $WeztermDirectories = @()
+        if ($command) {
+            $resolved = [IO.File]::ResolveLinkTarget($command.Source, $true)
+            $executable = if ($resolved) { $resolved.FullName } else { $command.Source }
+            $WeztermDirectories += Split-Path $executable -Parent
+        }
+        $WeztermDirectories += @('/Applications/WezTerm.app/Contents/MacOS', "$HOME/Applications/WezTerm.app/Contents/MacOS")
+    }
+    $directory = $null
+    foreach ($candidate in $WeztermDirectories) {
+        if ((Test-Path -LiteralPath (Join-Path $candidate 'wezterm') -PathType Leaf) -and
+            (Test-Path -LiteralPath (Join-Path $candidate 'wezterm-gui') -PathType Leaf)) {
+            $directory = [IO.Path]::GetFullPath($candidate)
+            break
+        }
+    }
+    if (-not $directory) {
+        throw "Install the trusted macOS WezTerm $Version app first, in /Applications or ~/Applications, or expose its binaries on PATH. This preview does not download macOS dependencies."
+    }
+    foreach ($binary in @('wezterm', 'wezterm-gui')) {
+        $actual = Invoke-WezboxNative (Join-Path $directory $binary) @('--version')
+        if ($actual -cnotmatch ('\A(?:wezterm|wezterm-gui) ' + [regex]::Escape($Version) + '\z')) {
+            throw "The macOS $binary must be the pinned WezTerm $Version build; found: $actual"
+        }
+    }
+    if (-not $Devtunnel) {
+        $command = Get-Command devtunnel -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($command) { $Devtunnel = $command.Source }
+    }
+    if (-not $Devtunnel -or -not (Test-Path -LiteralPath $Devtunnel -PathType Leaf)) {
+        throw 'Install the trusted Microsoft Dev Tunnel CLI for macOS and expose devtunnel on PATH. No login or download was started.'
+    }
+    return @{
+        directory = $directory; version = $Version; devtunnel = $Devtunnel
+        pwsh = (Get-Process -Id $PID).Path
+    }
+}
+
 function Get-WezboxTools {
     param([string]$InstallRoot, [string]$SourceRoot, [switch]$Laptop)
-    $dependency = (Get-Content "$SourceRoot\dependencies.json" -Raw | ConvertFrom-Json).wezterm
+    $platform = Get-WezboxPlatform
+    if (-not $Laptop) { Assert-WezboxPlatformCapability Host $platform }
+    $dependency = (Get-Content "$SourceRoot/dependencies.json" -Raw | ConvertFrom-Json).wezterm
+    if ($platform.isMacOS) { return Get-WezboxMacLaptopTools $dependency.version }
     $directory = Join-Path $InstallRoot "tools\wezterm-$($dependency.version)"
     $required = @('wezterm.exe', 'wezterm-mux-server.exe', 'OpenConsole.exe', 'conpty.dll')
     if ($Laptop) { $required += 'wezterm-gui.exe' }
@@ -331,26 +361,32 @@ return {
 
 function Write-WezboxClientConfig {
     param([string]$Path, [string]$Certificates, [string]$Name, [int]$Port,
-        [string]$PowerShell, [string]$ProfilePath, [string]$PipeName)
+        [string]$PowerShell, [string]$ProfilePath, [string]$PipeName,
+        [int]$OwnerPid, [long]$OwnerStarted)
     Assert-WezboxName $Name
-    $cert = ConvertTo-WezboxLuaString $Certificates
+    $platform = Get-WezboxPlatform
+    if ($ProfilePath) {
+        if (-not $PowerShell) { throw 'Persistent client requires a PowerShell executable.' }
+        if (-not $PipeName -and $platform.isWindows) { $PipeName = 'wezbox-' + [guid]::NewGuid().ToString('N') }
+        Assert-WezboxPipeEndpoint $PipeName $platform
+        if ($platform.isMacOS -and ($OwnerPid -le 0 -or $OwnerStarted -le 0)) { throw 'The Mac status helper requires its connector identity.' }
+    }
+    $clientKey = ConvertTo-WezboxLuaString (Join-Path $Certificates 'client-key.pem')
+    $clientCert = ConvertTo-WezboxLuaString (Join-Path $Certificates 'client.pem')
+    $rootCert = ConvertTo-WezboxLuaString (Join-Path $Certificates 'ca.pem')
     Write-WezboxText $Path @"
-local cert = $cert
 local config = {
   tls_clients = {{
     name = '$Name',
     remote_address = '127.0.0.1:$Port',
     expected_cn = 'localhost',
-    pem_private_key = cert .. '\\client-key.pem',
-    pem_cert = cert .. '\\client.pem',
-    pem_root_certs = { cert .. '\\ca.pem' },
+    pem_private_key = $clientKey,
+    pem_cert = $clientCert,
+    pem_root_certs = { $rootCert },
   }},
 }
 "@
     if ($ProfilePath) {
-        if (-not $PowerShell) { throw 'Persistent client requires a PowerShell executable.' }
-        if (-not $PipeName) { $PipeName = 'wezbox-' + [guid]::NewGuid().ToString('N') }
-        if ($PipeName -notmatch '^wezbox-[a-f0-9]{32}$') { throw 'Invalid local pipe identity.' }
         $responseTimeout = 90
         if (Test-Path -LiteralPath $ProfilePath) {
             $savedProfile = Read-WezboxClientState $ProfilePath
@@ -358,6 +394,8 @@ local config = {
                 $responseTimeout = 350
             }
         }
+        $sessionId = if ($platform.isMacOS) { [IO.Path]::GetFileName([IO.Path]::GetDirectoryName($PipeName)) } else { $PipeName }
+        $ownerArguments = if ($platform.isMacOS) { "'-OwnerPid', '$OwnerPid', '-OwnerStarted', '$OwnerStarted'," } else { '' }
         $options = @"
 local wezterm = require 'wezterm'
 local appearance = wezterm.home_dir .. '/.config/wezterm/appearance.lua'
@@ -370,15 +408,16 @@ end
 config.enable_tab_bar = true
 config.tab_bar_at_bottom = false
 config.hide_tab_bar_if_only_one_tab = false
-dofile($(ConvertTo-WezboxLuaString "$PSScriptRoot\RetainedClient.lua"))(config, wezterm, {
+dofile($(ConvertTo-WezboxLuaString "$PSScriptRoot/RetainedClient.lua"))(config, wezterm, {
   name = '$Name',
-  pipe = '$PipeName',
+  pipe = '$sessionId',
   response_timeout = $responseTimeout,
   status_command = {
     $(ConvertTo-WezboxLuaString $PowerShell), '-NoLogo', '-NoProfile', '-File',
-    $(ConvertTo-WezboxLuaString "$PSScriptRoot\Invoke-Wezbox.ps1"),
+    $(ConvertTo-WezboxLuaString "$PSScriptRoot/Invoke-Wezbox.ps1"),
     '-Mode', 'ConnectionStatus', '-ProfilePath', $(ConvertTo-WezboxLuaString $ProfilePath),
-    '-PipeName', '$PipeName',
+    '-PipeName', $(ConvertTo-WezboxLuaString $PipeName),
+    $ownerArguments
   },
 })
 "@
@@ -412,8 +451,8 @@ function Get-WezboxForwardedPort {
 
 function Start-WezboxClientTunnel {
     param($Profile, [string]$Directory, $Session)
-    $stdout = "$Directory\connect.stdout.log"
-    $stderr = "$Directory\connect.stderr.log"
+    $stdout = Join-Path $Directory 'connect.stdout.log'
+    $stderr = Join-Path $Directory 'connect.stderr.log'
     if ($Session) {
         $credential = & $Session.credentialProvider $Session
         $client = [WezboxKettlebridge]::Connect($Profile.devtunnel, $Profile.tunnelId, $credential.token, $stdout, $stderr)
@@ -445,32 +484,64 @@ function Start-WezboxClientTunnel {
 
 function Install-WezboxRuntime {
     param([string]$InstallRoot, [string]$SourceRoot, [string]$PowerShell)
-    foreach ($directory in @('lib', 'bin', 'profiles', 'exports')) {
-        [IO.Directory]::CreateDirectory((Join-Path $InstallRoot $directory)) | Out-Null
+    $platform = Get-WezboxPlatform
+    $comparison = if ($platform.isWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+    foreach ($directory in @('lib', 'bin', 'profiles', 'exports', 'skills', 'docs')) {
+        Protect-WezboxDirectory (Join-Path $InstallRoot $directory)
     }
-    foreach ($file in @('Wezbox.psm1', 'Bootstrap.ps1', 'Invoke-Wezbox.ps1', 'ProcessJob.cs',
+    foreach ($file in @('Wezbox.psm1', 'Bootstrap.ps1', 'Platform.ps1', 'Invoke-Wezbox.ps1', 'ProcessJob.cs', 'MacWatchdog.ps1',
             'Connection.cs', 'ClientEvents.cs', 'RetainedClient.lua', 'Kettlebridge.psm1', 'KettlebridgeLocal.cs',
+            'WezboxCommand.ps1', 'Exec.ps1', 'Exec.psm1', 'ExecRunner.ps1', 'ExecTransport.cs',
             'kettlebridge.html', 'kettlebridge-app.js', 'kettlebridge-qr-1.4.4.js', 'kettlebridge-qr.LICENSE')) {
-        if ([IO.Path]::GetFullPath("$SourceRoot\lib\$file") -ne [IO.Path]::GetFullPath("$InstallRoot\lib\$file")) {
-            Copy-Item "$SourceRoot\lib\$file" "$InstallRoot\lib\$file" -Force
+        $from = [IO.Path]::GetFullPath("$SourceRoot/lib/$file")
+        $to = [IO.Path]::GetFullPath("$InstallRoot/lib/$file")
+        Assert-WezboxNotLink $to
+        if (-not [string]::Equals($from, $to, $comparison)) { Copy-Item -LiteralPath $from -Destination $to -Force }
+    }
+    $skillDirectory = Join-Path $InstallRoot 'skills/wezbox-exec'
+    Protect-WezboxDirectory $skillDirectory
+    $skillSource = [IO.Path]::GetFullPath("$SourceRoot/skills/wezbox-exec/SKILL.md")
+    $skillTarget = [IO.Path]::GetFullPath((Join-Path $skillDirectory 'SKILL.md'))
+    Assert-WezboxNotLink $skillTarget
+    if (-not [string]::Equals($skillSource, $skillTarget, $comparison)) {
+        Copy-Item -LiteralPath $skillSource -Destination $skillTarget -Force
+    }
+    $docsDirectory = Join-Path $InstallRoot 'docs'
+    Protect-WezboxDirectory $docsDirectory
+    $docsSource = [IO.Path]::GetFullPath("$SourceRoot/docs/headless-exec.md")
+    $docsTarget = [IO.Path]::GetFullPath((Join-Path $docsDirectory 'headless-exec.md'))
+    Assert-WezboxNotLink $docsTarget
+    if (-not [string]::Equals($docsSource, $docsTarget, $comparison)) {
+        Copy-Item -LiteralPath $docsSource -Destination $docsTarget -Force
+    }
+    $manifest = "$InstallRoot/dependencies.json"
+    Assert-WezboxNotLink $manifest
+    if (-not [string]::Equals([IO.Path]::GetFullPath("$SourceRoot/dependencies.json"), [IO.Path]::GetFullPath($manifest), $comparison)) {
+        Copy-Item -LiteralPath "$SourceRoot/dependencies.json" -Destination $manifest -Force
+    }
+    $bin = Join-Path $InstallRoot 'bin'
+    $launcher = Join-Path $bin $(if ($platform.isWindows) { 'wezbox.cmd' } else { 'wezbox' })
+    $runtime = [IO.Path]::GetFullPath("$InstallRoot/lib/WezboxCommand.ps1")
+    Write-WezboxText $launcher (Get-WezboxLauncherText $PowerShell $runtime $platform)
+    if ($platform.isMacOS) {
+        [IO.File]::SetUnixFileMode($launcher, ([IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite -bor [IO.UnixFileMode]::UserExecute))
+        Write-Host ('For new terminals, add to your shell configuration: export PATH=' + (ConvertTo-WezboxShellString $bin) + ':"$PATH"')
+    }
+    else {
+        $userPath = [string][Environment]::GetEnvironmentVariable('Path', 'User')
+        if ($bin -notin @($userPath -split ';')) {
+            [Environment]::SetEnvironmentVariable('Path', ($userPath.TrimEnd(';') + ';' + $bin).TrimStart(';'), 'User')
         }
     }
-    if ([IO.Path]::GetFullPath("$SourceRoot\dependencies.json") -ne [IO.Path]::GetFullPath("$InstallRoot\dependencies.json")) {
-        Copy-Item "$SourceRoot\dependencies.json" "$InstallRoot\dependencies.json" -Force
-    }
-    Write-WezboxText "$InstallRoot\bin\wezbox.cmd" "@`"$PowerShell`" -NoLogo -NoProfile -ExecutionPolicy Bypass -File `"$InstallRoot\lib\Invoke-Wezbox.ps1`" %*`r`n"
-    $bin = Join-Path $InstallRoot 'bin'
-    $userPath = [string][Environment]::GetEnvironmentVariable('Path', 'User')
-    if ($bin -notin @($userPath -split ';')) {
-        [Environment]::SetEnvironmentVariable('Path', ($userPath.TrimEnd(';') + ';' + $bin).TrimStart(';'), 'User')
-    }
-    if ($bin -notin @($env:PATH -split ';')) { $env:PATH = "$bin;$env:PATH" }
+    $separator = [IO.Path]::PathSeparator
+    if ($bin -notin @($env:PATH -split [regex]::Escape([string]$separator))) { $env:PATH = "$bin$separator$env:PATH" }
 }
 
 function Get-WezboxTaskPrefix {
     param([string]$InstallRoot, [string]$Name)
-    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes("$sid|$InstallRoot")))
+    $identity = if ((Get-WezboxPlatform).isWindows) { [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+        else { [Environment]::UserName + '|' + $HOME }
+    $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes("$identity|$InstallRoot")))
     return "Wezbox-$($hash.Substring(0, 10))-$Name"
 }
 
@@ -521,6 +592,7 @@ function Register-WezboxTasks {
 
 function Install-WezboxHost {
     param([string]$Name, [int]$Port, [string]$InstallRoot, [string]$SourceRoot, [Security.SecureString]$PairingPassword)
+    Assert-WezboxPlatformCapability Host
     if (-not $Name) { $Name = Read-Host 'Name for this DevBox (for example, Work)' }
     Assert-WezboxName $Name
     $InstallRoot = [IO.Path]::GetFullPath($InstallRoot)
@@ -603,6 +675,7 @@ function Install-WezboxHost {
 function Install-WezboxLaptop {
     param([string]$PairingFile, [string]$Name, [string]$InstallRoot, [string]$SourceRoot,
         [Security.SecureString]$PairingPassword, [switch]$NoConnect)
+    Assert-WezboxLaptopSetup -NoConnect:$NoConnect
     if (-not $PairingFile) { $PairingFile = (Read-Host 'Path to the encrypted .wezbox pairing file').Trim('"') }
     if ((Get-Item -LiteralPath $PairingFile).Length -gt 131072) { throw 'Pairing file is too large.' }
     if (-not $PairingPassword) { $PairingPassword = Read-Host 'Pairing password' -AsSecureString }

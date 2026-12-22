@@ -18,6 +18,7 @@ $originalSocket = $env:WEZTERM_UNIX_SOCKET
 $originalUser = $env:USER
 $originalTarget = $env:WEZBOX_TEST_TARGET
 $originalLoggedOut = $env:WEZBOX_TEST_LOGGED_OUT
+$originalStallFile = $env:WEZBOX_TEST_STALL_FILE
 
 function Assert {
     param([bool]$Condition, [string]$Message)
@@ -58,6 +59,7 @@ try {
     Write-WezboxServerConfig "$scratch\server.lua" "$scratch\certs" $serverPort $shell
     $env:USER = $username
     $env:WEZBOX_TEST_TARGET = "$serverPort"
+    $env:WEZBOX_TEST_STALL_FILE = Join-Path $scratch 'stall-tunnel-pid.txt'
     $server = Start-IsolatedProcess "$WeztermDirectory\wezterm-mux-server.exe" @(
         '--config-file', "$scratch\server.lua")
     Wait-Condition { Test-WezboxPort $serverPort } | Out-Null
@@ -318,6 +320,37 @@ public static class WezboxReconnectCapture {
     $tunnel.Dispose()
     $owner = @(Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $newPort -State Listen)[0].OwningProcess
     $tunnel = Get-Process -Id $owner
+    # Keep both the fake tunnel process and its forwarding port alive, but stop
+    # delivering mux bytes. Recovery must not depend on process exit or focus.
+    Write-WezboxText $env:WEZBOX_TEST_STALL_FILE "$($tunnel.Id)"
+    Assert (Test-WezboxPort $newPort) 'Stalled tunnel still passes the local TCP-listener check'
+    # Tardiness is measured for outstanding mux requests, not a deliberately
+    # quiet shell. Queue input in this disposable shell to demand a response.
+    $remote = @(Get-Panes | Where-Object { $_.tab_title -eq 'Remote work' })[0]
+    Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', $config,
+        'cli', '--no-auto-start', 'send-text', '--pane-id', "$($remote.pane_id)",
+        "# stalled-transport-test`r") | Out-Null
+    $stalledPid = $tunnel.Id
+    $stalledStarted = $tunnel.StartTime
+    $serverStarted = $server.StartTime
+    Wait-Condition { $tunnel.HasExited } 120 | Out-Null
+    Assert $tunnel.HasExited 'Focused stalled session replaces its live-but-unresponsive tunnel automatically'
+    Assert ((Get-Process -Id $server.Id).StartTime -eq $serverStarted) 'Stall recovery never restarts the remote mux'
+    $recoveredContent = Wait-Condition {
+        $rows = @(Get-Panes | Where-Object { $_.tab_title -eq 'Remote work' })
+        if ($rows.Count -ne 1) { return $null }
+        $text = Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', $config,
+            'cli', '--no-auto-start', 'get-text', '--pane-id', "$($rows[0].pane_id)")
+        if ($text.Contains($marker)) { return $text }
+    } 90
+    Assert ($recoveredContent.Contains($marker)) 'Shell transcript survives the listening-but-stalled tunnel'
+    $gui.Refresh()
+    Assert ($gui.MainWindowHandle -eq $window) 'Stall recovery retains the existing GUI window'
+    $tunnel.Dispose()
+    $recoveredPort = Get-WezboxForwardedPort (Read-WezboxSharedText "$directory\connect.stdout.log") 9879
+    $owner = @(Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $recoveredPort -State Listen)[0].OwningProcess
+    $tunnel = Get-Process -Id $owner
+    Assert ($tunnel.Id -ne $stalledPid -or $tunnel.StartTime -ne $stalledStarted) 'Recovered connection owns a fresh tunnel process'
     Stop-Process -Id $connector.Id
     $connector.WaitForExit()
     Assert ($gui.WaitForExit(10000)) 'Explicit connector stop ends its owned GUI'
@@ -359,6 +392,7 @@ finally {
     $env:USER = $originalUser
     $env:WEZBOX_TEST_TARGET = $originalTarget
     $env:WEZBOX_TEST_LOGGED_OUT = $originalLoggedOut
+    $env:WEZBOX_TEST_STALL_FILE = $originalStallFile
     foreach ($process in @($connector, $gui, $tunnel, $server)) {
         if ($process) {
             if (-not $process.HasExited) { Stop-Process -Id $process.Id -ErrorAction SilentlyContinue }

@@ -1,21 +1,22 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-Import-Module "$PSScriptRoot\Wezbox.psm1" -DisableNameChecking
-if (-not ('WezboxKettlebridge' -as [type])) { Add-Type -Path "$PSScriptRoot\KettlebridgeLocal.cs" }
+Import-Module "$PSScriptRoot/Wezbox.psm1" -DisableNameChecking
+if (-not ('WezboxKettlebridge' -as [type])) { Add-Type -Path "$PSScriptRoot/KettlebridgeLocal.cs" }
 
 function Get-WezboxKettlebridgeProfile {
     param([string]$Root, [string]$Name, [string]$Broker, $Tools)
     Assert-WezboxName $Name
     # Never follow a profile junction into another profile/installation.
-    foreach ($path in @($Root, "$Root\profiles", "$Root\profiles\$Name", "$Root\profiles\$Name\kettlebridge")) {
-        if ((Test-Path $path) -and ((Get-Item $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            throw 'Kettlebridge profile paths must not be reparse points.'
-        }
+    $profiles = Join-Path $Root 'profiles'
+    $connectionDirectory = Join-Path $profiles $Name
+    $directory = Join-Path $connectionDirectory 'kettlebridge'
+    foreach ($path in @($Root, $profiles, $connectionDirectory, $directory)) {
+        Assert-WezboxNotLink $path
     }
-    $directory = "$Root\profiles\$Name\kettlebridge"
     Protect-WezboxDirectory $directory
-    $path = "$directory\profile.json"
-    if (Test-Path $path) {
+    $path = Join-Path $directory 'profile.json'
+    Assert-WezboxNotLink $path
+    if (Test-Path -LiteralPath $path) {
         $profile = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
         if ($profile.schema -ne 1 -or $profile.authMode -cne 'kettlebridge' -or $profile.name -cne $Name -or $profile.target -cne $Name) {
             throw 'Unsupported Kettlebridge profile metadata.'
@@ -23,30 +24,30 @@ function Get-WezboxKettlebridgeProfile {
     }
     else {
         if (-not $Tools) {
-            $toolsPath = "$Root\laptop-tools.json"
-            $legacyPath = "$Root\profiles\$Name\profile.json"
-            if (Test-Path $toolsPath) {
-                if ((Get-Item $toolsPath -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Invalid laptop tools metadata path.' }
+            $toolsPath = Join-Path $Root 'laptop-tools.json'
+            $legacyPath = Join-Path $connectionDirectory 'profile.json'
+            if (Test-Path -LiteralPath $toolsPath) {
+                Assert-WezboxNotLink $toolsPath
                 $installed = Get-Content -LiteralPath $toolsPath -Raw | ConvertFrom-Json
                 if ($installed.schema -ne 1 -or $installed.role -cne 'laptop') { throw 'Unsupported laptop tools metadata.' }
                 $Tools = @{ directory = $installed.weztermDirectory; devtunnel = $installed.devtunnel; pwsh = $installed.pwsh }
             }
-            elseif (Test-Path $legacyPath) {
+            elseif (Test-Path -LiteralPath $legacyPath) {
                 $legacy = Get-Content -LiteralPath $legacyPath -Raw | ConvertFrom-Json
                 if ($legacy.role -ne 'laptop') { throw 'Kettlebridge client mode requires laptop tools.' }
                 $Tools = @{ directory = $legacy.weztermDirectory; devtunnel = $legacy.devtunnel; pwsh = $legacy.pwsh }
             }
             else { throw 'Install prerequisites first with setup-laptop.ps1 -Kettlebridge -Name <name>.' }
         }
-        $version = (Get-Content "$Root\dependencies.json" -Raw | ConvertFrom-Json).wezterm.version
+        $version = (Get-Content "$Root/dependencies.json" -Raw | ConvertFrom-Json).wezterm.version
         $profile = [pscustomobject]@{
             schema = 1; role = 'laptop'; authMode = 'kettlebridge'; name = $Name; target = $Name
             broker = ''; weztermVersion = $version; weztermDirectory = $Tools.directory
             devtunnel = $Tools.devtunnel; pwsh = $Tools.pwsh
-            config = "$directory\gui\wezterm.lua"; tunnelId = ''; port = 0
+            config = [IO.Path]::GetFullPath("$directory/gui/wezterm.lua"); tunnelId = ''; port = 0
         }
     }
-    $pinnedVersion = (Get-Content "$Root\dependencies.json" -Raw | ConvertFrom-Json).wezterm.version
+    $pinnedVersion = (Get-Content "$Root/dependencies.json" -Raw | ConvertFrom-Json).wezterm.version
     if ($profile.weztermVersion -cne $pinnedVersion) { throw 'Kettlebridge profile requires the pinned WezTerm version.' }
     if (-not $Broker) { $Broker = $profile.broker }
     if (-not $Broker) { $Broker = Read-Host "Trusted HTTPS Kettlebridge broker origin for $Name" }
@@ -57,8 +58,9 @@ function Get-WezboxKettlebridgeProfile {
 
 function New-WezboxKettlebridgeSession {
     param($Profile, [string]$Directory, [string]$ProfilePath)
-    Protect-WezboxDirectory "$Directory\certs"
-    $keyPath = "$Directory\certs\client-key.pem"
+    $certificates = Join-Path $Directory 'certs'
+    Protect-WezboxDirectory $certificates
+    $keyPath = Join-Path $certificates 'client-key.pem'
     $key = [Security.Cryptography.RSA]::Create(3072)
     try {
         if (Test-Path $keyPath) {
@@ -72,12 +74,16 @@ function New-WezboxKettlebridgeSession {
             request = { param($Origin, $Route, $Body) [WezboxKettlebridge]::Post($Origin, $Route, $Body) }
             now = { [DateTimeOffset]::UtcNow }; wait = { Start-Sleep -Seconds 1 }
             showPage = { param($Projection)
-                $page = [WezboxKettlebridgePage]::new("$PSScriptRoot\kettlebridge.html", "$PSScriptRoot\kettlebridge-qr-1.4.4.js",
-                    "$PSScriptRoot\kettlebridge-app.js", ($Projection | ConvertTo-Json -Compress))
+                $page = [WezboxKettlebridgePage]::new("$PSScriptRoot/kettlebridge.html", "$PSScriptRoot/kettlebridge-qr-1.4.4.js",
+                    "$PSScriptRoot/kettlebridge-app.js", ($Projection | ConvertTo-Json -Compress))
                 Write-Host "Approve $($Projection.target) using your already trusted phone. Compare $($Projection.code)."
                 Write-Host $page.Url
-                Start-Process $page.Url | Out-Null
-                return $page
+                try {
+                    if ((Get-WezboxPlatform).isMacOS) { Invoke-WezboxNative '/usr/bin/open' @($page.Url) | Out-Null }
+                    else { Start-Process $page.Url | Out-Null }
+                    return $page
+                }
+                catch { $page.Dispose(); throw }
             } }
     }
     catch { $key.Dispose(); throw }
@@ -224,8 +230,8 @@ function Get-WezboxKettlebridgeCredential {
             if ($reply.PSObject.Properties['cipherHash'] -and $reply.cipherHash -cne $cipherHash) { throw 'Encrypted receipt hash mismatch.' }
             # Persist only the public certificates and local private key required by WezTerm.
             $stage = 'certificate-write'
-            Write-WezboxText "$($Session.directory)\certs\ca.pem" $grant.caPem
-            Write-WezboxText "$($Session.directory)\certs\client.pem" $grant.clientPem
+            Write-WezboxText (Join-Path $Session.directory 'certs/ca.pem') $grant.caPem
+            Write-WezboxText (Join-Path $Session.directory 'certs/client.pem') $grant.clientPem
             $profile.tunnelId = $grant.tunnelId; $profile.port = $grant.port
             Save-WezboxJson $Session.profilePath $profile
             $stage = 'ack'
@@ -252,17 +258,19 @@ function Get-WezboxKettlebridgeCredential {
 
 function Install-WezboxKettlebridgeLaptop {
     param([string]$Name, [string]$Broker, [string]$InstallRoot, [string]$SourceRoot, [switch]$NoConnect)
+    Assert-WezboxLaptopSetup -Kettlebridge -NoConnect:$NoConnect
     if (-not $Name) { $Name = Read-Host 'Local Kettlebridge target name' }
     Assert-WezboxName $Name
     Initialize-WezboxRoot $InstallRoot
     Protect-WezboxDirectory $InstallRoot
     $tools = Get-WezboxTools $InstallRoot $SourceRoot -Laptop
     Install-WezboxRuntime $InstallRoot $SourceRoot $tools.pwsh
-    Save-WezboxJson "$InstallRoot\laptop-tools.json" @{
+    Save-WezboxJson (Join-Path $InstallRoot 'laptop-tools.json') @{
         schema = 1; role = 'laptop'; weztermDirectory = $tools.directory
         devtunnel = $tools.devtunnel; pwsh = $tools.pwsh
     }
     Get-WezboxKettlebridgeProfile $InstallRoot $Name $Broker $tools | Out-Null
     Write-Host "Installed optional mode. Connect with: wezbox $Name --kettlebridge"
-    if (-not $NoConnect) { & $tools.pwsh -NoProfile -File "$InstallRoot\lib\Invoke-Wezbox.ps1" $Name '--kettlebridge' }
+    if ((Get-WezboxPlatform).isMacOS) { Write-Host 'Experimental macOS client: real GUI/phone acceptance must be verified on your Mac.' }
+    if (-not $NoConnect) { & $tools.pwsh -NoProfile -File "$InstallRoot/lib/Invoke-Wezbox.ps1" $Name '--kettlebridge' }
 }

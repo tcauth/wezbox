@@ -71,6 +71,14 @@ public static class WezboxPipeTestClient
 '@
 }
 
+# A macOS caller can supply a private, short /tmp root rather than inherit the
+# potentially overlong per-user TMPDIR. Keep Windows fixture names unchanged.
+function New-PipeTestName {
+    $runtimeRoot = Get-Variable -Name pipeRuntimeRoot -ValueOnly -ErrorAction SilentlyContinue
+    if ($runtimeRoot) { return Join-Path $runtimeRoot ('p-' + [guid]::NewGuid().ToString('N')) }
+    return 'wezbox-test-' + [guid]::NewGuid().ToString('N')
+}
+
 function Get-PipeTestRequest {
     param([WezboxClientEvents]$Events)
     $clock = [Diagnostics.Stopwatch]::StartNew()
@@ -93,7 +101,7 @@ function Assert-PipeTestReleased {
 
 $pipeChecksBefore = $script:checks
 $pipeEncoding = [Text.UTF8Encoding]::new($false, $true)
-$pipeName = 'wezbox-test-' + [guid]::NewGuid().ToString('N')
+$pipeName = New-PipeTestName
 $pipeEvents = [WezboxClientEvents]::new($pipeName)
 try {
     Assert ($pipeEvents.PipeName -eq $pipeName) 'Supervisor exposes only the isolated test pipe name'
@@ -106,6 +114,9 @@ try {
     $pipeClient = [WezboxPipeTestClient]::Exchange($pipeName, $pipeEncoding.GetBytes($pipeHello + "`n"), 'initial hello')
     $pipeRequest = Get-PipeTestRequest $pipeEvents
     Assert ($pipeRequest.Id -eq 0 -and $pipeRequest.Hello -and -not $pipeRequest.Restart) 'Hello frame queues a typed initial request'
+    if ($IsWindows -or $IsMacOS) {
+        Assert ($pipeRequest.PeerPid -eq $PID) 'Permissive fixtures still expose the real native peer PID'
+    }
     Assert ($pipeRequest.ClientPid -eq 4242 -and $pipeRequest.Started -eq 637000000000000000 -and
         $pipeRequest.Socket -ceq 'test-bridge.sock') 'Hello preserves the bridge identity fields'
     Assert (-not $pipeClient.IsCompleted) 'Pipe client waits asynchronously until PowerShell completes its request'
@@ -176,7 +187,7 @@ Assert-PipeTestReleased $pipeName
 # Cover cancellation while accepting, reading a partial frame, and awaiting the
 # PowerShell reply. Dispose itself runs off-thread so every wait stays bounded.
 foreach ($pipeStage in @('accept', 'read', 'reply')) {
-    $pipeName = 'wezbox-test-' + [guid]::NewGuid().ToString('N')
+    $pipeName = New-PipeTestName
     $pipeEvents = [WezboxClientEvents]::new($pipeName)
     $pipeIdleClient = $null
     $pipePendingClient = $null
