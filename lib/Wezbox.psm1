@@ -387,6 +387,13 @@ local config = {
 }
 "@
     if ($ProfilePath) {
+        $responseTimeout = 90
+        if (Test-Path -LiteralPath $ProfilePath) {
+            $savedProfile = Read-WezboxClientState $ProfilePath
+            if ($savedProfile -and $savedProfile.PSObject.Properties['authMode'] -and $savedProfile.authMode -ceq 'kettlebridge') {
+                $responseTimeout = 350
+            }
+        }
         $sessionId = if ($platform.isMacOS) { [IO.Path]::GetFileName([IO.Path]::GetDirectoryName($PipeName)) } else { $PipeName }
         $ownerArguments = if ($platform.isMacOS) { "'-OwnerPid', '$OwnerPid', '-OwnerStarted', '$OwnerStarted'," } else { '' }
         $options = @"
@@ -404,6 +411,7 @@ config.hide_tab_bar_if_only_one_tab = false
 dofile($(ConvertTo-WezboxLuaString "$PSScriptRoot/RetainedClient.lua"))(config, wezterm, {
   name = '$Name',
   pipe = '$sessionId',
+  response_timeout = $responseTimeout,
   status_command = {
     $(ConvertTo-WezboxLuaString $PowerShell), '-NoLogo', '-NoProfile', '-File',
     $(ConvertTo-WezboxLuaString "$PSScriptRoot/Invoke-Wezbox.ps1"),

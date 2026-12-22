@@ -123,6 +123,47 @@ Generated GUI configuration lives in `profiles\NAME\gui\`, separate from mutable
 IPC and tunnel logs: the pinned WezTerm watches its config's parent directory,
 so placing those files together would repeatedly reload the GUI configuration.
 
+### Power-aware recovery and diagnostics
+
+Healthy focus changes do not probe or replace the tunnel. A focused connection
+must remain tardy for multiple observations before domain-only reattachment;
+only a continued stall or a real failed mux attachment requests tunnel replacement.
+Submission failures and unanswered IPC requests have bounded retries. Responses
+from before a suspend-sized observation gap cannot apply stale failure evidence.
+The helper defers recovery when the network is unavailable, during suspend, and
+for a short grace after resume/address changes. Background windows retain their
+existing connection but do not actively retry. No sleep-prevention requests or
+extra network keeper are installed.
+
+The local status bridge waits for state/resize and owner-process exit events
+rather than polling at 200/250 ms. Its `wezbox_refresh` capability keeps reloads
+compatible with existing banner-only bridges. The GUI retains its two-second
+in-memory status timer for this pinned WezTerm version.
+
+`profiles/NAME/recovery.jsonl` records UTC observation times, relay transition
+markers, stream end direction, requested local closes, and tunnel restart reasons.
+It rotates at 1 MiB with one previous file and never records terminal contents,
+raw provider lines, exception messages, tokens, or certificates. GUI recovery
+transitions are also recorded in WezTerm's normal GUI log. Provider-log timestamps
+are observation times, not proof of when a network fault began. Watcher/log failures
+must not terminate the connection.
+
+Local validation:
+
+```powershell
+.\tests\Run-Tests.ps1 -WeztermDirectory <installed-portable-directory>
+.\tests\ClientLifecycle.Tests.ps1
+.\tests\RecoveryDiagnostics.Tests.ps1
+.\tests\Reconnect.Tests.ps1 -WeztermDirectory <installed-portable-directory>
+.\tests\Reconnect.Tests.ps1 -WeztermDirectory <installed-portable-directory> -Kettlebridge
+```
+
+The reconnect tests launch an owned GUI and localhost fixture, interrupt only
+that fixture, and verify same-window recovery and preserved shell transcript.
+They do not suspend the laptop or establish the cause of an unexplained live drop.
+A real sleep/resume cycle and controlled energy measurements remain separate
+acceptance checks.
+
 ### Optional Kettlebridge phone approval (source preview)
 
 The default commands above remain the legacy pairing/owner-login mode. An updated

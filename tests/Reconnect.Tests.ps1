@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$WeztermDirectory, [switch]$Kettlebridge)
+param([Parameter(Mandatory)][string]$WeztermDirectory, [switch]$Kettlebridge, [string]$EvidenceDirectory)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -194,6 +194,44 @@ f = assert(io.open(count_file, 'wb')); f:write(tostring(count + 1)); f:close()
     Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', $config,
         'cli', '--no-auto-start', 'activate-pane', '--pane-id', "$($remote.pane_id)") | Out-Null
     Assert-WindowTitle 'WezBox [Work] — Remote work'
+    # Drive a real owned native resize and inspect the resulting status pane.
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class WezboxReconnectWindow {
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int width, int height, uint flags);
+}
+'@
+    [void][WezboxReconnectWindow]::SetWindowPos($window, [IntPtr]::Zero, 0, 0, 1100, 700, 0x16)
+    Wait-Condition {
+        $text = Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', $config,
+            'cli', '--no-auto-start', 'get-text', '--pane-id', "$($connectionPane.pane_id)")
+        $text.Contains('[READY] WezBox - Work')
+    } | Out-Null
+    Assert $true 'Event-driven banner renders READY after real window resize'
+    if ($EvidenceDirectory) {
+        [IO.Directory]::CreateDirectory($EvidenceDirectory) | Out-Null
+        Add-Type -AssemblyName System.Drawing
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class WezboxReconnectCapture {
+    [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
+}
+'@
+        $rect = [WezboxReconnectCapture+Rect]::new()
+        if (-not [WezboxReconnectCapture]::GetWindowRect($window, [ref]$rect)) { throw 'Owned screenshot rectangle unavailable' }
+        $bitmap = [Drawing.Bitmap]::new($rect.Right - $rect.Left, $rect.Bottom - $rect.Top)
+        $graphics = [Drawing.Graphics]::FromImage($bitmap)
+        $dc = $graphics.GetHdc()
+        try {
+            Assert ([WezboxReconnectCapture]::PrintWindow($window, $dc, 2)) 'Owned application window screenshot captured'
+        } finally { $graphics.ReleaseHdc($dc); $graphics.Dispose() }
+        try { $bitmap.Save((Join-Path $EvidenceDirectory 'isolated-reconnect.png'), [Drawing.Imaging.ImageFormat]::Png) }
+        finally { $bitmap.Dispose() }
+    }
     $gui.Refresh()
     $privateBefore = $gui.PrivateMemorySize64
     $reloads = [IO.File]::ReadAllText($reloadCounter)
@@ -213,6 +251,10 @@ f = assert(io.open(count_file, 'wb')); f:write(tostring(count + 1)); f:close()
         (Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', $config,
             'cli', '--no-auto-start', 'get-text', '--pane-id', "$($remote.pane_id)")).Contains($marker)
     } | Out-Null
+    $paneIds = @((Get-Panes).pane_id | Sort-Object)
+    [IO.File]::AppendAllText($config, "`n-- isolated hot-reload validation`n")
+    Wait-Condition { [IO.File]::ReadAllText($reloadCounter) -ne $reloads } | Out-Null
+    Assert ((@((Get-Panes).pane_id | Sort-Object) -join ',') -eq ($paneIds -join ',')) 'Config hot reload preserves existing local and remote pane identities'
     $tunnelPort = Get-WezboxForwardedPort (Read-WezboxSharedText "$directory\connect.stdout.log") 9879
     $owner = @(Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $tunnelPort -State Listen)[0].OwningProcess
     $tunnel = Get-Process -Id $owner
@@ -220,7 +262,10 @@ f = assert(io.open(count_file, 'wb')); f:write(tostring(count + 1)); f:close()
         # Expiry must not interrupt a still-working TLS session on ordinary focus.
         Write-WezboxText "$directory\expire-test-grant" 'expire task-only credential'
         Write-WezboxText $focus '1'
-        Wait-Condition { -not (Test-Path "$directory\expire-test-grant") } | Out-Null
+        # Healthy focus now correctly makes no supervisor request. Leave the
+        # fixture marker pending until transport recovery actually needs one.
+        Start-Sleep -Seconds 3
+        Assert (Test-Path "$directory\expire-test-grant") 'Healthy focus does not even probe the supervisor'
         $tunnel.Refresh()
         Assert (-not $tunnel.HasExited) 'Focus after credential expiry preserves the healthy tunnel'
         Assert (-not (Test-Path "$directory\approval-count.txt")) 'Healthy attached session does not request reapproval'

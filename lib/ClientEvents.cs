@@ -332,23 +332,44 @@ public static class WezboxPipeBridge
 
     private static void Emit(string json, WezboxConnectionStatus status)
     {
-        // Capability advertisement keeps a config reload compatible with an
-        // already-running pre-banner bridge; Lua sends display frames only here.
+        // Separate capabilities keep config reloads compatible with pre-banner
+        // and banner-only bridges that cannot consume resize refresh frames.
         status.WriteControl("\x1b]1337;SetUserVar=wezbox_banner=MQ==\a" +
+            "\x1b]1337;SetUserVar=wezbox_refresh=MQ==\a" +
             "\x1b]1337;SetUserVar=wezbox_result=" +
             Convert.ToBase64String(Encoding.UTF8.GetBytes(json)) + "\a");
     }
 
-    private static bool IsLiveOwner(int ownerPid, long ownerStarted)
+    private static Process OpenOwner(int ownerPid, long ownerStarted)
     {
-        if (ownerPid <= 0 || ownerStarted <= 0) return false;
+        if (ownerPid <= 0 || ownerStarted <= 0) return null;
+        Process owner = null;
         try
         {
-            // Never retain a Process object's cached StartTime across observations.
-            using (Process owner = Process.GetProcessById(ownerPid))
-                return !owner.HasExited && owner.StartTime.ToUniversalTime().Ticks == ownerStarted;
+            owner = Process.GetProcessById(ownerPid);
+            // Pin this process identity before validating it. Keep the same handle
+            // for the exit wait rather than reopening a possibly reused PID.
+            _ = owner.SafeHandle;
+            if (!owner.HasExited && owner.StartTime.ToUniversalTime().Ticks == ownerStarted)
+                return owner;
         }
-        catch (Exception) { return false; }
+        catch (Exception) { /* An unverifiable owner must never allow an unowned run. */ }
+        if (owner != null) owner.Dispose();
+        return null;
+    }
+
+    private static async Task WatchOwner(Process owner, CancellationToken token)
+    {
+        try
+        {
+            await owner.WaitForExitAsync(token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
+        catch (Exception)
+        {
+            // Losing the ability to watch the validated owner is fail-closed too.
+        }
+        if (!token.IsCancellationRequested) Environment.Exit(1);
     }
 
     public static void RunOwned(string endpoint, string socket, int responseSeconds, int ownerPid, long ownerStarted)
@@ -359,33 +380,24 @@ public static class WezboxPipeBridge
     public static void RunOwned(string endpoint, string socket, int responseSeconds, int ownerPid, long ownerStarted, string name)
     {
         if (responseSeconds < 80 || responseSeconds > 340) throw new ArgumentOutOfRangeException(nameof(responseSeconds));
-        if (!IsLiveOwner(ownerPid, ownerStarted))
+        using (Process owner = OpenOwner(ownerPid, ownerStarted))
         {
-            Environment.Exit(1);
-            return;
-        }
-        using (var stopOwner = new CancellationTokenSource())
-        {
-            // This must run independently of both the pipe exchange and pane stdin:
-            // the status PTY can have its own session after the GUI has disappeared.
-            Task monitor = Task.Run(async () =>
+            if (owner == null)
             {
-                while (!stopOwner.IsCancellationRequested)
+                Environment.Exit(1);
+                return;
+            }
+            using (var stopOwner = new CancellationTokenSource())
+            {
+                // Independent of pipe exchange and pane stdin: the status PTY
+                // can have its own session after the GUI has disappeared.
+                Task monitor = WatchOwner(owner, stopOwner.Token);
+                try { Run(endpoint, socket, responseSeconds, name); }
+                finally
                 {
-                    if (!IsLiveOwner(ownerPid, ownerStarted))
-                    {
-                        if (!stopOwner.IsCancellationRequested) Environment.Exit(1);
-                        return;
-                    }
-                    await Task.Delay(250, stopOwner.Token).ConfigureAwait(false);
+                    stopOwner.Cancel();
+                    monitor.GetAwaiter().GetResult();
                 }
-            });
-            try { Run(endpoint, socket, responseSeconds, name); }
-            finally
-            {
-                stopOwner.Cancel();
-                try { monitor.GetAwaiter().GetResult(); }
-                catch (OperationCanceledException) { }
             }
         }
     }
@@ -423,15 +435,19 @@ public static class WezboxPipeBridge
                     using (JsonDocument frame = JsonDocument.Parse(next))
                     {
                         JsonElement display;
-                        if (frame.RootElement.TryGetProperty("status", out display))
+                        JsonElement refresh;
+                        bool hasStatus = frame.RootElement.TryGetProperty("status", out display);
+                        bool hasRefresh = frame.RootElement.TryGetProperty("refresh", out refresh);
+                        if (hasStatus || hasRefresh)
                         {
                             // Presentation-only notifications never reach the pipe,
                             // complete a request, or affect reconnect/backoff state.
-                            if (display.ValueKind == JsonValueKind.String)
+                            if (hasStatus && display.ValueKind == JsonValueKind.String)
                             {
                                 try { status.Set(display.GetString()); }
                                 catch (ArgumentException) { /* Ignore unknown display states. */ }
                             }
+                            if (hasRefresh && refresh.ValueKind == JsonValueKind.True) status.Refresh();
                             next = ReadConsoleFrame();
                             continue;
                         }
@@ -526,7 +542,6 @@ public static class WezboxPipeBridge
 // Owns only the local Connection pane; transport and stdin remain with the bridge.
 public sealed class WezboxConnectionStatus : IDisposable
 {
-    private const int PollMilliseconds = 200;
     private const int MaximumTextWidth = 240;
     private readonly object gate = new object();
     private readonly string name;
@@ -536,9 +551,8 @@ public sealed class WezboxConnectionStatus : IDisposable
     private bool disposed;
     private bool outputFailed;
     private bool ownsScreen;
-    private string renderedState;
-    private int renderedColumns;
-    private int renderedRows;
+    private long renderRequested = 1;
+    private long renderCompleted;
 
     public WezboxConnectionStatus(string name)
     {
@@ -568,6 +582,19 @@ public sealed class WezboxConnectionStatus : IDisposable
         {
             if (disposed || this.state == next) return;
             this.state = next;
+            unchecked { renderRequested++; }
+            Monitor.PulseAll(gate);
+        }
+    }
+
+    // GUI resize notifications are presentation-only. Count requests, not states:
+    // resizing back to the same dimensions must still repair terminal reflow.
+    public void Refresh()
+    {
+        lock (gate)
+        {
+            if (disposed) return;
+            unchecked { renderRequested++; }
             Monitor.PulseAll(gate);
         }
     }
@@ -656,8 +683,14 @@ public sealed class WezboxConnectionStatus : IDisposable
             {
                 while (!disposed && !outputFailed)
                 {
-                    RenderIfChanged();
-                    if (!disposed && !outputFailed) Monitor.Wait(gate, PollMilliseconds);
+                    while (!disposed && !outputFailed && renderCompleted == renderRequested)
+                        Monitor.Wait(gate);
+                    if (disposed || outputFailed) break;
+                    // Consume under gate so a Refresh cannot be lost between the
+                    // render and the indefinite wait, even when state is unchanged.
+                    long request = renderRequested;
+                    Render();
+                    renderCompleted = request;
                 }
             }
         }
@@ -674,13 +707,11 @@ public sealed class WezboxConnectionStatus : IDisposable
     }
 
     // Called only under gate. No newline, relative movement or scroll operation.
-    private void RenderIfChanged()
+    private void Render()
     {
         int columns = Console.WindowWidth;
         int rows = Console.WindowHeight;
         if (columns <= 0 || rows <= 0) return;
-        if (ownsScreen && renderedState == state &&
-            renderedColumns == columns && renderedRows == rows) return;
 
         string[] frame = GetFrame(name, state, columns, rows);
         var text = new StringBuilder(768);
@@ -705,9 +736,6 @@ public sealed class WezboxConnectionStatus : IDisposable
         text.Append("\x1b[H");
         Console.Write(text.ToString());
         Console.Out.Flush();
-        renderedState = state;
-        renderedColumns = columns;
-        renderedRows = rows;
     }
 
     private void RestoreConsole()

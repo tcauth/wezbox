@@ -77,16 +77,19 @@ return {}
         '--config-file', "$scratch\window-title-tests.lua", 'show-keys')
     Assert (-not [string]::IsNullOrWhiteSpace($keys)) 'Window title formatter passes Lua regression tests'
     Write-WezboxText "$scratch\retained-client-tests.lua" @"
-dofile($(ConvertTo-WezboxLuaString "$PSScriptRoot\RetainedClient.Tests.lua"))(
-  $(ConvertTo-WezboxLuaString "$source\lib\RetainedClient.lua"))
-local passed = assert(io.open($(ConvertTo-WezboxLuaString "$scratch\retained-client.passed"), 'w'))
-passed:write('passed'); passed:close()
+local ok, result = pcall(function()
+  return dofile($(ConvertTo-WezboxLuaString "$PSScriptRoot\RetainedClient.Tests.lua"))(
+    $(ConvertTo-WezboxLuaString "$source\lib\RetainedClient.lua"))
+end)
+local f = assert(io.open($(ConvertTo-WezboxLuaString "$scratch\lua-result.txt"), 'w'))
+f:write(ok and ('PASS: ' .. tostring(result)) or ('FAIL: ' .. tostring(result)))
+f:close()
+assert(ok, result)
 return {}
 "@
     $keys = Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @(
         '--config-file', "$scratch\retained-client-tests.lua", 'show-keys')
+    Assert (-not [string]::IsNullOrWhiteSpace($keys)) 'WezTerm runs Lua regression configuration'
     # show-keys can silently fall back to defaults after a Lua config error.
-    # A nonempty key table / exit 0 alone does not prove assertions executed.
-    Assert ((Test-Path "$scratch\retained-client.passed") -and
-        [IO.File]::ReadAllText("$scratch\retained-client.passed") -eq 'passed') 'Idle, focus-storm and asynchronous reconnect Lua regressions pass'
+    Assert (([IO.File]::ReadAllText("$scratch\lua-result.txt")) -match '^PASS: \d+$') 'Recovery state-machine checks pass (including config-loader fallback protection)'
 }
