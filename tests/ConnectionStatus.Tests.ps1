@@ -30,5 +30,5 @@ try {
 $bridgeSource = [IO.File]::ReadAllText("$source/lib/ClientEvents.cs")
 Assert ($bridgeSource.Contains('mode & ~4u')) 'Windows PTY input echo is disabled without changing line-input mode'
 Assert ($bridgeSource.Contains('finally { restoreInput(); }')) 'Bridge restores original terminal input mode'
-Assert ($bridgeSource.Contains('status.Set("CONNECTING")')) 'Actual bridge updates pending exchanges'
+Assert ($bridgeSource.Contains('transport.Set("CONNECTING")')) 'Actual bridge updates pending exchanges through ownership-aware presentation'
 Assert (-not $bridgeSource.Contains('status.Set("READY")')) 'Successful tunnel exchange alone never claims remote readiness'

@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$WeztermDirectory, [switch]$Kettlebridge, [string]$EvidenceDirectory)
+param([Parameter(Mandatory)][string]$WeztermDirectory, [switch]$Kettlebridge, [switch]$SingleInteractiveClient, [switch]$TakeoverOnly, [switch]$ConfirmTakeover, [string]$EvidenceDirectory)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -11,6 +11,8 @@ $server = $null
 $connector = $null
 $gui = $null
 $tunnel = $null
+$gateway = $null
+$otherOwner = $null
 $requestLock = $null
 $resultLock = $null
 $script:checks = 0
@@ -19,6 +21,7 @@ $originalUser = $env:USER
 $originalTarget = $env:WEZBOX_TEST_TARGET
 $originalLoggedOut = $env:WEZBOX_TEST_LOGGED_OUT
 $originalStallFile = $env:WEZBOX_TEST_STALL_FILE
+if ($ConfirmTakeover -and -not $SingleInteractiveClient) { throw '-ConfirmTakeover requires -SingleInteractiveClient.' }
 
 function Assert {
     param([bool]$Condition, [string]$Message)
@@ -63,6 +66,12 @@ try {
     $server = Start-IsolatedProcess "$WeztermDirectory\wezterm-mux-server.exe" @(
         '--config-file', "$scratch\server.lua")
     Wait-Condition { Test-WezboxPort $serverPort } | Out-Null
+    if ($SingleInteractiveClient) {
+        Add-Type -Path "$source/lib/Ownership.cs"
+        $gateway = [WezboxOwnershipServer]::new(0, $serverPort, "$scratch/certs/ca.pem",
+            "$scratch/certs/server.pem", "$scratch/certs/server-key.pem", $username, "$scratch/owner.json")
+        $env:WEZBOX_TEST_TARGET = [string]$gateway.Port
+    }
     $root = "$scratch\laptop"
     $directory = if ($Kettlebridge) { "$root\profiles\Work\kettlebridge" } else { "$root\profiles\Work" }
     Protect-WezboxDirectory "$root\lib"
@@ -128,6 +137,7 @@ if ($session -and (Test-Path "$directory\expire-test-grant")) {
         $connectorArguments += '--kettlebridge'
         $env:WEZBOX_TEST_LOGGED_OUT = '1'
     }
+    if ($SingleInteractiveClient) { $profileData.singleInteractiveClient = $true }
     Save-WezboxJson $profilePath $profileData
     $connector = Start-IsolatedProcess $shell $connectorArguments
     $presence = Wait-Condition {
@@ -258,6 +268,7 @@ public static class WezboxReconnectCapture {
     $tunnelPort = Get-WezboxForwardedPort (Read-WezboxSharedText "$directory\connect.stdout.log") 9879
     $owner = @(Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $tunnelPort -State Listen)[0].OwningProcess
     $tunnel = Get-Process -Id $owner
+    if (-not $TakeoverOnly) {
     if ($Kettlebridge) {
         # Expiry must not interrupt a still-working TLS session on ordinary focus.
         Write-WezboxText "$directory\expire-test-grant" 'expire task-only credential'
@@ -351,14 +362,123 @@ public static class WezboxReconnectCapture {
     $owner = @(Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $recoveredPort -State Listen)[0].OwningProcess
     $tunnel = Get-Process -Id $owner
     Assert ($tunnel.Id -ne $stalledPid -or $tunnel.StartTime -ne $stalledStarted) 'Recovered connection owns a fresh tunnel process'
+    }
+    if ($SingleInteractiveClient) {
+        Write-WezboxText $focus '1'
+        $otherOwner = [WezboxOwnershipClient]::new($gateway.Port, "$scratch/certs", $null)
+        Assert $otherOwner.Supported 'Second logical client negotiated ownership transport'
+        Assert ($otherOwner.EnsureConnected($true)) 'Explicit second-client sign-in claims ownership'
+        $takeoverStage = 'displacement banner'
+        Wait-Condition {
+            $text = Invoke-WezboxNative "$WeztermDirectory/wezterm.exe" @('--config-file', $config,
+                'cli', '--no-auto-start', 'get-text', '--pane-id', "$($connectionPane.pane_id)")
+            ($text -replace '\s+', ' ').Contains('Disconnected because another client signed in.')
+        } | Out-Null
+        Assert $true 'Existing GUI displays authoritative displacement reason'
+        if ($EvidenceDirectory) {
+            $rect = [WezboxReconnectCapture+Rect]::new()
+            [void][WezboxReconnectCapture]::GetWindowRect($window, [ref]$rect)
+            $bitmap = [Drawing.Bitmap]::new($rect.Right - $rect.Left, $rect.Bottom - $rect.Top)
+            $graphics = [Drawing.Graphics]::FromImage($bitmap); $dc = $graphics.GetHdc()
+            try { [void][WezboxReconnectCapture]::PrintWindow($window, $dc, 2) }
+            finally { $graphics.ReleaseHdc($dc); $graphics.Dispose() }
+            try { $bitmap.Save((Join-Path $EvidenceDirectory 'displaced-client.png'), [Drawing.Imaging.ImageFormat]::Png) }
+            finally { $bitmap.Dispose() }
+        }
+        $takeoverStage = 'visible local reason pane'
+        # Pinned WezTerm can keep a local failed-attach Connecting... tab. It is
+        # not a remote connection; assert the actual visible pane instead.
+        Assert-WindowTitle 'WezBox [Work] — Connection'
+        Assert $true 'Displaced GUI visibly selects the local reason pane'
+        $startTicks = $server.StartTime.ToUniversalTime().Ticks
+        $tunnelIdentity = $tunnel.StartTime.ToUniversalTime().Ticks
+        $recoveryText = Read-WezboxSharedText "$directory/recovery.jsonl"
+        Start-Sleep -Seconds 8
+        Assert ($otherOwner.State -eq 'Ready') 'Focused old GUI cannot automatically steal ownership back'
+        Assert ($server.StartTime.ToUniversalTime().Ticks -eq $startTicks) 'Takeover leaves original mux server alive'
+        Assert (-not $tunnel.HasExited -and $tunnel.StartTime.ToUniversalTime().Ticks -eq $tunnelIdentity) 'Displaced client does not restart its tunnel'
+        Assert (Test-Path "$directory/interactive-displaced.json") 'Displacement latch persists across launcher restarts'
+        Assert ((Read-WezboxSharedText "$directory/recovery.jsonl") -eq $recoveryText) 'Displaced idle window performs no periodic transport recovery'
+        if ($ConfirmTakeover) {
+            # Real key input needs an actual foreground window; posted modifier
+            # messages do not update OS keyboard state. Check the owned HWND/PID
+            # immediately before every chord and restore the old foreground later.
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class WezboxTakeoverKeys {
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int mode);
+}
+'@
+            $previousForeground = [WezboxTakeoverKeys]::GetForegroundWindow()
+            [void][WezboxTakeoverKeys]::ShowWindow($window, 9)
+            [void][WezboxReconnectWindow]::SetWindowPos($window, [IntPtr]::Zero, 0, 0, 1400, 850, 0x16)
+            [void][WezboxTakeoverKeys]::SetForegroundWindow($window)
+            $keySender = New-Object -ComObject WScript.Shell
+            function Send-OwnedKeys([string]$Keys) {
+                [uint32]$ownerPid = 0
+                [void][WezboxTakeoverKeys]::GetWindowThreadProcessId($window, [ref]$ownerPid)
+                if ($ownerPid -ne $gui.Id -or $gui.HasExited -or
+                    [WezboxTakeoverKeys]::GetForegroundWindow() -ne $window) {
+                    throw 'Owned fixture is not foreground; no keyboard input sent.'
+                }
+                $keySender.SendKeys($Keys)
+            }
+            function Open-TakeoverConfirmation { Send-OwnedKeys '^+r' }
+            function Save-OwnedScreenshot([string]$Name) {
+                if (-not $EvidenceDirectory) { return }
+                $rect = [WezboxReconnectCapture+Rect]::new()
+                if (-not [WezboxReconnectCapture]::GetWindowRect($window, [ref]$rect)) { throw 'Owned screenshot rectangle unavailable.' }
+                $bitmap = [Drawing.Bitmap]::new($rect.Right - $rect.Left, $rect.Bottom - $rect.Top)
+                $graphics = [Drawing.Graphics]::FromImage($bitmap); $dc = $graphics.GetHdc()
+                try {
+                    if (-not [WezboxReconnectCapture]::PrintWindow($window, $dc, 2)) { throw 'Owned screenshot capture failed.' }
+                } finally { $graphics.ReleaseHdc($dc); $graphics.Dispose() }
+                try { $bitmap.Save((Join-Path $EvidenceDirectory $Name), [Drawing.Imaging.ImageFormat]::Png) }
+                finally { $bitmap.Dispose() }
+            }
+            $takeoverStage = 'real confirmation cancellation'
+            Open-TakeoverConfirmation
+            Start-Sleep -Milliseconds 600
+            Save-OwnedScreenshot 'takeover-confirmation.png'
+            # Enter on the first/default Cancel choice must not affect ownership.
+            Send-OwnedKeys '{ENTER}'
+            Start-Sleep -Milliseconds 500
+            Assert ($otherOwner.State -eq 'Ready') 'Default real confirmation choice does not evict other owner'
+            $takeoverStage = 'real confirmed reconnect'
+            Open-TakeoverConfirmation
+            Start-Sleep -Milliseconds 400
+            Send-OwnedKeys '{DOWN}'
+            Send-OwnedKeys '{ENTER}'
+            Wait-Condition { $otherOwner.State -eq 'Displaced' } | Out-Null
+            Assert $true 'Explicit real GUI reconnect confirmation displaces the other owner'
+            Wait-Condition {
+                $rows = @(Get-Panes | Where-Object { $_.tab_title -eq 'Remote work' })
+                if ($rows.Count -ne 1) { return $false }
+                $text = Invoke-WezboxNative "$WeztermDirectory/wezterm.exe" @('--config-file', $config,
+                    'cli', '--no-auto-start', 'get-text', '--pane-id', "$($rows[0].pane_id)")
+                $text.Contains($marker)
+            } | Out-Null
+            Assert $true 'Confirmed takeover reattaches the existing remote shell transcript'
+            Assert (-not (Test-Path "$directory/interactive-displaced.json")) 'Confirmed takeover clears persisted local displacement marker'
+            Assert-WindowTitle 'WezBox [Work] — Remote work'
+            Save-OwnedScreenshot 'takeover-reconnected.png'
+        }
+    }
     Stop-Process -Id $connector.Id
     $connector.WaitForExit()
     Assert ($gui.WaitForExit(10000)) 'Explicit connector stop ends its owned GUI'
     $modeLabel = if ($Kettlebridge) { 'Kettlebridge with fake approval/service boundary' } else { 'legacy fixture' }
-    Write-Host "PASS: $script:checks checks ($modeLabel): named-pipe bridge, retained GUI, >60-second outage and remote shell preservation"
+    $scenario = if ($TakeoverOnly) { 'ownership displacement, visible reason, no automatic reclaim, live mux preserved' }
+        else { 'named-pipe bridge, retained GUI, >60-second outage and remote shell preservation' }
+    Write-Host "PASS: $script:checks checks ($modeLabel): $scenario"
 }
 catch {
     Write-Host "Reconnect test failure: $($_.Exception.Message)"
+    if (Get-Variable takeoverStage -ErrorAction SilentlyContinue) { Write-Host "Takeover stage: $takeoverStage"; Write-Host ($_.ScriptStackTrace) }
     # Distinguish process exit from a changed HWND without masking the original failure.
     try {
         if ($gui) {
@@ -386,6 +506,12 @@ catch {
     throw
 }
 finally {
+    if ((Get-Variable previousForeground -ErrorAction SilentlyContinue) -and
+        [WezboxTakeoverKeys]::GetForegroundWindow() -eq $window) {
+        [void][WezboxTakeoverKeys]::SetForegroundWindow($previousForeground)
+    }
+    if ($otherOwner) { $otherOwner.Dispose() }
+    if ($gateway) { $gateway.Dispose() }
     if ($requestLock) { $requestLock.Dispose() }
     if ($resultLock) { $resultLock.Dispose() }
     $env:WEZTERM_UNIX_SOCKET = $originalSocket

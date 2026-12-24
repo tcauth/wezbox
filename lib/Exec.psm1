@@ -193,6 +193,7 @@ function Invoke-WezboxExec {
     $platform = Get-WezboxPlatform
     if (-not $platform.isWindows) { throw 'Headless exec currently supports Windows clients only; macOS GUI Kettlebridge connections are unchanged.' }
     if (-not ('WezboxExecTransport' -as [type])) { Add-Type -Path "$PSScriptRoot/ExecTransport.cs" }
+    if (-not ('WezboxOwnershipClient' -as [type])) { Add-Type -Path "$PSScriptRoot/Ownership.cs" }
     # Exec is a dedicated launcher process, never an imported interactive-shell command.
     if (-not ('WezboxProcessJob' -as [type])) { Add-Type -Path "$PSScriptRoot/ProcessJob.cs" }
     [WezboxProcessJob]::Attach()
@@ -203,7 +204,7 @@ function Invoke-WezboxExec {
     # an arbitrarily nested TEMP from an automation host for this endpoint.
     $temporary = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
     $workspace = Join-Path $temporary ('w-' + [guid]::NewGuid().ToString('N').Substring(0, 20))
-    $tunnel = $null; $transport = $null; $session = $null; $pane = $null; $cli = $null
+    $tunnel = $null; $transport = $null; $ownership = $null; $session = $null; $pane = $null; $cli = $null
     $submitted = $false; $record = $null
     Protect-WezboxDirectory $workspace
     try {
@@ -239,7 +240,13 @@ function Invoke-WezboxExec {
         $tunnel = Start-WezboxClientTunnel $profile $workspace -Session $session
         $certificates = Join-Path $directory 'certs'
         $socket = Join-Path $workspace 'mux.sock'
-        $transport = [WezboxExecTransport]::new($socket, $tunnel.port, (Join-Path $certificates 'ca.pem'),
+        # Exec is authenticated but never acquires or displaces GUI ownership.
+        $ownership = [WezboxOwnershipClient]::new([int]$tunnel.port, $certificates, $null, $true)
+        if (-not $ownership.EnsureConnected($false)) { throw 'Authenticated exec transport could not be established.' }
+        if ($profile.PSObject.Properties['singleInteractiveClient'] -and $profile.singleInteractiveClient -eq $true -and -not $ownership.Supported) {
+            throw 'This profile requires ownership transport but the host did not negotiate it.'
+        }
+        $transport = [WezboxExecTransport]::new($socket, $ownership.Port, (Join-Path $certificates 'ca.pem'),
             (Join-Path $certificates 'client.pem'), (Join-Path $certificates 'client-key.pem'))
         $config = Join-Path $workspace 'cli.lua'
         Write-WezboxText $config 'return { unix_domains = {}, tls_clients = {}, automatically_reload_config = false, initial_cols = 120, initial_rows = 256 }'
@@ -289,6 +296,7 @@ function Invoke-WezboxExec {
             catch { [Console]::Error.WriteLine("Could not confirm cleanup of owned pane $pane for execution $($Options.id). Remote runner has bounded execution/delivery deadlines; inspect local receipt.") }
         }
         if ($transport) { $transport.Dispose() }
+        if ($ownership) { $ownership.Dispose() }
         if ($tunnel) {
             $process = $tunnel.process
             try {

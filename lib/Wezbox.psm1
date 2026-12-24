@@ -320,6 +320,11 @@ function Unprotect-WezboxPairing {
 function Assert-WezboxPairing {
     param($Payload, [string]$Version)
     Assert-WezboxName $Payload.name
+    $hasOwnership = if ($Payload -is [Collections.IDictionary]) { $Payload.Contains('singleInteractiveClient') }
+        else { $null -ne $Payload.PSObject.Properties['singleInteractiveClient'] }
+    if ($hasOwnership -and $Payload.singleInteractiveClient -isnot [bool]) {
+        throw 'Invalid pairing singleInteractiveClient metadata; expected a boolean.'
+    }
     if ($Payload.schema -ne 1 -or $Payload.weztermVersion -ne $Version -or
         $Payload.tunnelId -cnotmatch '^[a-zA-Z0-9][a-zA-Z0-9.-]{2,150}$' -or
         ($Payload.port -isnot [long] -and $Payload.port -isnot [int]) -or
@@ -490,7 +495,7 @@ function Install-WezboxRuntime {
         Protect-WezboxDirectory (Join-Path $InstallRoot $directory)
     }
     foreach ($file in @('Wezbox.psm1', 'Bootstrap.ps1', 'Platform.ps1', 'Invoke-Wezbox.ps1', 'ProcessJob.cs', 'MacWatchdog.ps1',
-            'Connection.cs', 'ClientEvents.cs', 'RetainedClient.lua', 'Kettlebridge.psm1', 'KettlebridgeLocal.cs',
+            'Connection.cs', 'ClientEvents.cs', 'Ownership.cs', 'RetainedClient.lua', 'Kettlebridge.psm1', 'KettlebridgeLocal.cs',
             'WezboxCommand.ps1', 'Exec.ps1', 'Exec.psm1', 'ExecRunner.ps1', 'ExecTransport.cs',
             'kettlebridge.html', 'kettlebridge-app.js', 'kettlebridge-qr-1.4.4.js', 'kettlebridge-qr.LICENSE')) {
         $from = [IO.Path]::GetFullPath("$SourceRoot/lib/$file")
@@ -590,31 +595,68 @@ function Register-WezboxTasks {
     }
 }
 
+function Get-WezboxUnusedPort {
+    param([int[]]$Excluded)
+    for ($attempt = 0; $attempt -lt 100; $attempt++) {
+        $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+        try {
+            $listener.Start()
+            $port = $listener.LocalEndpoint.Port
+            if ($port -notin $Excluded) { return $port }
+        }
+        finally { $listener.Stop() }
+    }
+    throw 'Could not allocate a free private mux port.'
+}
+
+function Assert-WezboxHostTakeoverAvailable {
+    param([string]$Name, [string]$InstallRoot, [switch]$SingleInteractiveClient)
+    if (-not $SingleInteractiveClient) { return }
+    Assert-WezboxName $Name
+    $profilePath = Join-Path ([IO.Path]::GetFullPath($InstallRoot)) "profiles\$Name\profile.json"
+    if (-not (Test-Path -LiteralPath $profilePath)) { return }
+    $profile = Get-Content -LiteralPath $profilePath -Raw | ConvertFrom-Json
+    if ($profile.PSObject.Properties['singleInteractiveClient'] -and $profile.singleInteractiveClient -eq $true) { return }
+    # This preflight also runs before the PowerShell bootstrap can install tools.
+    # Never move a live mux listener or restart the task: its shells must survive.
+    $task = Get-ScheduledTask -TaskName "$($profile.taskPrefix)-Mux" -ErrorAction SilentlyContinue
+    if ((Test-WezboxPort $profile.port) -or
+        ($task -and $task.State -eq 'Running' -and $task.Description -ceq "Wezbox managed profile: $profilePath")) {
+        throw 'Cannot enable -SingleInteractiveClient while the existing mux listener or managed Mux task is running. No host files were changed. Arrange a maintenance window and stop it yourself only after preserving your shells, then rerun setup.'
+    }
+}
+
 function Install-WezboxHost {
-    param([string]$Name, [int]$Port, [string]$InstallRoot, [string]$SourceRoot, [Security.SecureString]$PairingPassword)
+    param([string]$Name, [int]$Port, [string]$InstallRoot, [string]$SourceRoot, [Security.SecureString]$PairingPassword,
+        [switch]$SingleInteractiveClient)
     Assert-WezboxPlatformCapability Host
     if (-not $Name) { $Name = Read-Host 'Name for this DevBox (for example, Work)' }
     Assert-WezboxName $Name
     $InstallRoot = [IO.Path]::GetFullPath($InstallRoot)
+    $directory = Join-Path $InstallRoot "profiles\$Name"
+    $profilePath = Join-Path $directory 'profile.json'
+    $config = Join-Path $directory 'wezterm.lua'
+    $profile = $null
+    if (Test-Path -LiteralPath $profilePath) {
+        $profile = Get-Content -LiteralPath $profilePath -Raw | ConvertFrom-Json
+        if ($profile.role -ne 'host' -or ($Port -ne 0 -and $Port -ne $profile.port)) {
+            throw 'Existing profile has a different role or port; choose another name.'
+        }
+    }
+    Assert-WezboxHostTakeoverAvailable -Name $Name -InstallRoot $InstallRoot -SingleInteractiveClient:$SingleInteractiveClient
     Initialize-WezboxRoot $InstallRoot
     Protect-WezboxDirectory $InstallRoot
     $tools = Get-WezboxTools $InstallRoot $SourceRoot
     Assert-WezboxTunnelLogin $tools.devtunnel
     Install-WezboxRuntime $InstallRoot $SourceRoot $tools.pwsh
-    $directory = Join-Path $InstallRoot "profiles\$Name"
     Protect-WezboxDirectory $directory
-    $profilePath = Join-Path $directory 'profile.json'
-    $config = Join-Path $directory 'wezterm.lua'
-    if (Test-Path $profilePath) {
-        $profile = Get-Content $profilePath -Raw | ConvertFrom-Json
-        if ($profile.role -ne 'host' -or ($Port -ne 0 -and $Port -ne $profile.port)) {
-            throw 'Existing profile has a different role or port; choose another name.'
-        }
-    }
-    else {
+    if (-not $profile) {
         if ($Port -eq 0) {
-            $reserved = @(Get-ChildItem "$InstallRoot\profiles" -Filter profile.json -Recurse |
-                ForEach-Object { (Get-Content $_.FullName -Raw | ConvertFrom-Json).port })
+            $reserved = @(Get-ChildItem "$InstallRoot\profiles" -Filter profile.json -Recurse | ForEach-Object {
+                $saved = Get-Content $_.FullName -Raw | ConvertFrom-Json
+                $saved.port
+                if ($saved.PSObject.Properties['muxPort']) { $saved.muxPort }
+            })
             $Port = 9879
             while ($Port -lt 65535 -and ($Port -in $reserved -or (Test-WezboxPort $Port))) { $Port++ }
         }
@@ -630,8 +672,31 @@ function Install-WezboxHost {
         }
         Save-WezboxJson $profilePath $profile
     }
+    # Absence means legacy/off. An existing opt-in survives every rerun, including
+    # an explicitly false switch; setup does not silently downgrade an enabled host.
+    $ownershipEnabled = $profile.PSObject.Properties['singleInteractiveClient'] -and $profile.singleInteractiveClient -eq $true
+    if ($SingleInteractiveClient -and -not $ownershipEnabled) {
+        $reserved = @($profile.port) + @(Get-ChildItem "$InstallRoot\profiles" -Filter profile.json -Recurse | ForEach-Object {
+            $saved = Get-Content $_.FullName -Raw | ConvertFrom-Json
+            $saved.port
+            if ($saved.PSObject.Properties['muxPort']) { $saved.muxPort }
+        })
+        $profile | Add-Member -NotePropertyName muxPort -NotePropertyValue (Get-WezboxUnusedPort -Excluded $reserved) -Force
+        $profile | Add-Member -NotePropertyName singleInteractiveClient -NotePropertyValue $true -Force
+        Save-WezboxJson $profilePath $profile
+        $ownershipEnabled = $true
+    }
+    $muxPort = $profile.port
+    if ($ownershipEnabled) {
+        if (-not $profile.PSObject.Properties['muxPort'] -or
+            $profile.muxPort -lt 1 -or $profile.muxPort -gt 65535 -or $profile.muxPort -eq $profile.port) {
+            throw 'Enabled host profile requires a separate valid muxPort; refusing to replace its persisted configuration.'
+        }
+        $muxPort = $profile.muxPort
+        Write-Warning 'Single interactive client is enabled. Every connecting client needs the current Wezbox runtime; direct legacy mux clients are rejected.'
+    }
     New-WezboxCertificates "$directory\certs" $profile.username
-    Write-WezboxServerConfig $config "$directory\certs" $profile.port $profile.pwsh
+    Write-WezboxServerConfig $config "$directory\certs" $muxPort $profile.pwsh
     if (-not $profile.tunnelCreated) {
         $created = Invoke-WezboxNative $profile.devtunnel @('create', $profile.tunnelId, '--expiration', '30d', '--json') | ConvertFrom-Json
         $profile.tunnelId = $created.tunnel.tunnelId
@@ -664,6 +729,9 @@ function Install-WezboxHost {
         caPem = [IO.File]::ReadAllText("$directory\certs\ca.pem")
         clientPem = [IO.File]::ReadAllText("$directory\certs\client.pem")
         clientKeyPem = [IO.File]::ReadAllText("$directory\certs\client-key.pem")
+    }
+    if ($profile.PSObject.Properties['singleInteractiveClient']) {
+        $payload.singleInteractiveClient = [bool]$profile.singleInteractiveClient
     }
     $pairing = Join-Path $InstallRoot "exports\$Name.wezbox"
     Save-WezboxJson $pairing (Protect-WezboxPairing $payload $PairingPassword)
@@ -712,6 +780,9 @@ function Install-WezboxLaptop {
         tunnelId = $payload.tunnelId; devtunnel = $tools.devtunnel; pwsh = $tools.pwsh
         weztermDirectory = $tools.directory; config = "$directory\wezterm.lua"
     }
+    $hasOwnership = if ($payload -is [Collections.IDictionary]) { $payload.Contains('singleInteractiveClient') }
+        else { $null -ne $payload.PSObject.Properties['singleInteractiveClient'] }
+    if ($hasOwnership) { $profile.singleInteractiveClient = $payload.singleInteractiveClient }
     Save-WezboxJson $profilePath $profile
     Write-Host "Installed. In a new terminal: wezbox $Name"
     Write-Host 'Your existing WezTerm installation and configuration were not modified.'

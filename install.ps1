@@ -8,6 +8,7 @@ param(
     [ValidateRange(0, 65535)][int]$Port,
     [string]$PairingFile,
     [switch]$NoConnect,
+    [switch]$SingleInteractiveClient,
     [switch]$Kettlebridge,
     [string]$Broker
 )
@@ -18,10 +19,12 @@ if (-not $Role) {
     if ($Role -notin @('DevBox', 'Laptop')) { throw 'Choose DevBox or Laptop.' }
 }
 $setupParameters = @{}
-$allowed = if ($Role -eq 'DevBox') { @('Name', 'InstallRoot', 'Port') } else { @('Name', 'InstallRoot', 'PairingFile', 'NoConnect', 'Kettlebridge', 'Broker') }
-foreach ($parameter in @('Name', 'InstallRoot', 'Port', 'PairingFile', 'NoConnect', 'Kettlebridge', 'Broker')) {
+$allowed = if ($Role -eq 'DevBox') { @('Name', 'InstallRoot', 'Port', 'SingleInteractiveClient') } else { @('Name', 'InstallRoot', 'PairingFile', 'NoConnect', 'Kettlebridge', 'Broker') }
+foreach ($parameter in @('Name', 'InstallRoot', 'Port', 'PairingFile', 'NoConnect', 'SingleInteractiveClient', 'Kettlebridge', 'Broker')) {
     if ($PSBoundParameters.ContainsKey($parameter)) {
         if ($parameter -notin $allowed) { throw "-$parameter is not supported for -Role $Role." }
+        # Do not send a new, disabled option to feature-off older releases.
+        if ($parameter -eq 'SingleInteractiveClient' -and -not $SingleInteractiveClient) { continue }
         $setupParameters[$parameter] = $PSBoundParameters[$parameter]
     }
 }
