@@ -31,7 +31,15 @@ try {
 
     $module = Get-Module Wezbox
     & $module {
-        param($Scratch, $Source)
+        param($Scratch, $Source, [scriptblock]$Check)
+        # A cached module's session state does not inherit helper functions from
+        # the caller's current script scope. Pass the assertion explicitly.
+        function Assert([bool]$Condition, [string]$Message) { & $Check $Condition $Message }
+        function Assert-Throws([scriptblock]$Action, [string]$Expected) {
+            $message = ''
+            try { & $Action | Out-Null } catch { $message = $_.Exception.Message }
+            Assert ($message.Contains($Expected)) "Expected refusal '$Expected' ($message)"
+        }
         $script:fake = @{
             mutations = 0; tools = 0; runtime = 0; certs = 0; taskRunning = $false
             active = @(); tunnels = @{}; registered = 0; started = 0; payload = $null
@@ -181,7 +189,7 @@ try {
         $script:fake.taskRunning = $true
         & $realRegister $enabled $enabledPath $hostRoot
         Assert $true 'Running managed tasks are skipped, not replaced or stopped'
-    } $scratch $SourceRoot
+    } $scratch $SourceRoot ${function:Assert}
 
     # Bootstrap forwarding tests use inert setup fixtures, never a real install.
     $checkout = Join-Path $scratch 'bootstrap'

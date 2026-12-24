@@ -58,12 +58,20 @@ suite remains configured separately.
 
 ## Remaining acceptance
 
-The existing macOS Intel/ARM CI matrix now includes ownership integration and
-notification/lifecycle tests with private short Unix socket paths, but has not
-run for this uncommitted source. Its installed `pwsh` runtime is not pinned to
-the minimum supported PowerShell 7.4/.NET 8 version. A physical Windows-to-Mac takeover and
-native macOS confirmation interaction remain to be tested. No battery benchmark
-or security-isolation claim against the same credential-holding OS user is made.
+The first PR CI run passed the native ownership suite (82 checks; the two
+Windows-specific replacement-failure assertions do not run on Mac) and all 151
+notification/lifecycle checks on both macOS Intel and ARM. Those jobs later
+failed in a Kettlebridge fixture whose bare notification pipe name exceeded the
+Darwin socket limit; that fixture now uses a short private absolute endpoint.
+The Windows run passed ownership/lifecycle coverage, then exposed a provisioning
+assertion-helper scope issue after a prior module import; that test now receives
+its assertion callback explicitly and passes with a preloaded module locally.
+The full corrected CI run is pending. CI's installed `pwsh` runtime is not pinned
+to the minimum supported PowerShell 7.4/.NET 8 version.
+
+A physical Windows-to-Mac takeover and native macOS confirmation interaction
+remain to be tested. No battery benchmark or security-isolation claim against
+the same credential-holding OS user is made.
 
 Enabling the host changes its listener layout, so existing active hosts require
 a planned maintenance window; setup refuses to restart their live mux/shells.
