@@ -15,6 +15,18 @@ Reject { [WezboxBootstrap]::Broker('https://relay.example') } 'Broker selection 
 Assert ([WezboxBootstrap]::Broker('https://lab.use.devtunnels.ms') -ceq 'https://lab.use.devtunnels.ms') 'Broker selection canonical'
 foreach ($bad in @('list', 'STOP', 'NUL', '../escape', 'a b', ('x' * 33))) { Reject { [WezboxBootstrap]::Name($bad) } 'Safe target names only' }
 $now = [DateTimeOffset]::Parse('2026-12-24T00:00:00Z')
+# Legacy callers need not add an optional bootstrap member, even under StrictMode.
+$cached = [pscustomobject]@{ expiresAt = $now.AddHours(1).ToString('o'); marker = 'legacy-grant' }
+foreach ($legacy in @(
+    @{ profile = @{}; grant = $cached; now = { $now }.GetNewClosure() },
+    [pscustomobject]@{ profile = @{}; grant = $cached; now = { $now }.GetNewClosure() }
+)) {
+    $result = Get-WezboxKettlebridgeCredential $legacy
+    Assert ([object]::ReferenceEquals($result, $cached)) 'Legacy session without bootstrap preserves cached grant'
+    $hasBootstrap = if ($legacy -is [Collections.IDictionary]) { $legacy.Contains('bootstrap') }
+        else { $null -ne $legacy.PSObject.Properties['bootstrap'] }
+    Assert (-not $hasBootstrap) 'Legacy session shape is not mutated'
+}
 $session = @{ id = ('a' * 43); deadline = $now.AddSeconds(180); selection = $null; now = { $now }.GetNewClosure() }
 $waiting = @{ version = 1; id = $session.id; state = 'waiting'; expiresAt = $session.deadline.ToString('o') }
 $value = Read-WezboxBootstrapProjection $session ($waiting | ConvertTo-Json -Compress)
@@ -56,6 +68,9 @@ Assert ($launcher.Contains('$session.bootstrap = $bootstrap') -and $launcher.Con
 Assert ($launcher.Contains('no profile was overwritten')) 'Same-name different-instance profile is preserved'
 $module = Get-Content "$source/lib/Kettlebridge.psm1" -Raw
 Assert ($module.Contains('Publish-WezboxKettlebridgeBootstrapRequest') -and $module.Contains('else { $page = & $Session.showPage $projection }')) 'Legacy known-broker approval remains intact'
+Assert ($module.Contains("if (-not `$Name -and -not `$PhoneSelect) { `$Name = Read-Host 'Local Kettlebridge target name' }")) 'Existing setup retains target-name prompt'
+$setup = Get-Content "$source/setup-laptop.ps1" -Raw
+Assert ($setup.Contains('[switch]$PhoneSelect') -and $setup.Contains('-PhoneSelect:$PhoneSelect')) 'Unnamed setup is an explicit new opt-in'
 foreach ($file in Get-ChildItem $source -Recurse -Include *.ps1,*.psm1) {
     $errors = $null
     [Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$errors) | Out-Null

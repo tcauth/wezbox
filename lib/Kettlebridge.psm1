@@ -130,6 +130,10 @@ function Get-WezboxKettlebridgeSafeCategory {
 function Get-WezboxKettlebridgeCredential {
     param($Session)
     $profile = $Session.profile
+    # The optional bootstrap extension must not change legacy session shapes.
+    $bootstrap = $null
+    if ($Session -is [Collections.IDictionary]) { $bootstrap = $Session['bootstrap'] }
+    elseif ($Session.PSObject.Properties['bootstrap']) { $bootstrap = $Session.bootstrap }
     $receipt = $null
     $page = $null
     $acknowledged = $false
@@ -157,10 +161,10 @@ function Get-WezboxKettlebridgeCredential {
         $receipt = ConvertFrom-WezboxKettlebridgeJson $text
         $projection = @{ target = $profile.target; code = $receipt.code; approvalUrl = $receipt.approvalUrl; state = 'pending'; expiresAt = $receipt.expiresAt }
         $stage = 'local-page'
-        if ($Session.bootstrap) {
+        if ($bootstrap) {
             Import-Module "$PSScriptRoot/KettlebridgeBootstrap.psm1" -DisableNameChecking
-            Publish-WezboxKettlebridgeBootstrapRequest $Session.bootstrap $receipt $profile.broker $profile.target
-            $page = $Session.bootstrap.page
+            Publish-WezboxKettlebridgeBootstrapRequest $bootstrap $receipt $profile.broker $profile.target
+            $page = $bootstrap.page
         }
         else { $page = & $Session.showPage $projection }
         $stage = 'poll'
@@ -217,7 +221,7 @@ function Get-WezboxKettlebridgeCredential {
             if ($reply.state -cne $phase) { $boundaryRetried = $false }
             $phase = $reply.state
             $activeDeadline = $deadline
-            if ($Session.bootstrap) { $projection.approvalUrl = '' }
+            if ($bootstrap) { $projection.approvalUrl = '' }
             $projection.state = $reply.state
             $projection.expiresAt = $activeDeadline.ToString('o')
             $stage = 'local-page'
@@ -256,8 +260,8 @@ function Get-WezboxKettlebridgeCredential {
     }
     finally {
         if ($page) { $page.Dispose() }
-        if ($Session.bootstrap) {
-            $Session.bootstrap.page.Dispose()
+        if ($bootstrap) {
+            $bootstrap.page.Dispose()
             $Session.bootstrap = $null
         }
         if ($receipt -and -not $acknowledged) {
@@ -267,9 +271,11 @@ function Get-WezboxKettlebridgeCredential {
 }
 
 function Install-WezboxKettlebridgeLaptop {
-    param([string]$Name, [string]$Broker, [string]$InstallRoot, [string]$SourceRoot, [switch]$NoConnect)
+    param([string]$Name, [string]$Broker, [string]$InstallRoot, [string]$SourceRoot, [switch]$NoConnect, [switch]$PhoneSelect)
     Assert-WezboxLaptopSetup -Kettlebridge -NoConnect:$NoConnect
-    if ($Name) { Assert-WezboxName $Name }
+    if ($PhoneSelect -and ($Name -or $Broker)) { throw '-PhoneSelect cannot be combined with a target or broker override.' }
+    if (-not $Name -and -not $PhoneSelect) { $Name = Read-Host 'Local Kettlebridge target name' }
+    if (-not $PhoneSelect) { Assert-WezboxName $Name }
     if ($Broker -and -not $Name) { throw 'A broker override requires an explicit target name.' }
     Initialize-WezboxRoot $InstallRoot
     Protect-WezboxDirectory $InstallRoot

@@ -44,7 +44,9 @@ jobs:
           ./tests/MacProcess.Tests.ps1 -CompilationOnly
       - name: Test Kettlebridge OS contracts
         shell: pwsh
-        run: ./tests/Kettlebridge.Tests.ps1 -OsContracts
+        run: |
+          ./tests/KettlebridgeBootstrap.Tests.ps1
+          ./tests/Kettlebridge.Tests.ps1 -OsContracts
   macos-client:
     strategy:
       fail-fast: false
@@ -63,4 +65,6 @@ jobs:
           ./tests/MacProcess.Tests.ps1
       - name: Test Kettlebridge OS contracts
         shell: pwsh
-        run: ./tests/Kettlebridge.Tests.ps1 -OsContracts
+        run: |
+          ./tests/KettlebridgeBootstrap.Tests.ps1
+          ./tests/Kettlebridge.Tests.ps1 -OsContracts

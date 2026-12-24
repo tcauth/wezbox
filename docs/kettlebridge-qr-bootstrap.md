@@ -20,7 +20,9 @@ uses the existing KBW1 credential flow and opens the terminal normally.
 - Pair Teacup to that instance normally. This QR **cannot enroll an untrusted
   phone**, extend phone trust, or bypass the target's authorization policy.
 - Install current client prerequisites once:
-  `./setup-laptop.ps1 -Kettlebridge -NoConnect` (a target name is now optional).
+  `./setup-laptop.ps1 -Kettlebridge -PhoneSelect -NoConnect` (explicit opt-in
+  to install without a target). Without `-PhoneSelect`, the existing installer
+  keeps its target-name prompt and named-profile behavior.
 - Deploy the separate, minimal relay from the companion Kettlebridge change
   behind HTTPS. There is **no bundled public service, production endpoint or
   automatic cloud deployment** in these PRs.
