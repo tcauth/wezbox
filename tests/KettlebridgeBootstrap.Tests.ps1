@@ -71,6 +71,7 @@ Assert ($module.Contains('Publish-WezboxKettlebridgeBootstrapRequest') -and $mod
 Assert ($module.Contains("if (-not `$Name -and -not `$PhoneSelect) { `$Name = Read-Host 'Local Kettlebridge target name' }")) 'Existing setup retains target-name prompt'
 $setup = Get-Content "$source/setup-laptop.ps1" -Raw
 Assert ($setup.Contains('[switch]$PhoneSelect') -and $setup.Contains('-PhoneSelect:$PhoneSelect')) 'Unnamed setup is an explicit new opt-in'
+Assert ($setup.IndexOf('[string]$Broker') -lt $setup.IndexOf('[switch]$PhoneSelect')) 'New setup switch preserves existing positional parameter order'
 foreach ($file in Get-ChildItem $source -Recurse -Include *.ps1,*.psm1) {
     $errors = $null
     [Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$errors) | Out-Null

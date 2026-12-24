@@ -6,8 +6,8 @@ param(
     [Security.SecureString]$PairingPassword,
     [switch]$NoConnect,
     [switch]$Kettlebridge,
-    [switch]$PhoneSelect,
-    [string]$Broker
+    [string]$Broker,
+    [switch]$PhoneSelect
 )
 
 $ErrorActionPreference = 'Stop'
