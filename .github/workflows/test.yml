@@ -16,6 +16,8 @@ jobs:
           .\tests\Run-Tests.ps1
           .\tests\ClientLifecycle.Tests.ps1
           .\tests\RecoveryDiagnostics.Tests.ps1
+          .\tests\Ownership.Tests.ps1
+          .\tests\TakeoverProvisioning.Tests.ps1
       - name: Test headless command contracts
         shell: pwsh
         run: |
@@ -33,6 +35,7 @@ jobs:
           $cli = @(Get-ChildItem $tools -Filter wezterm.exe -Recurse)
           if ($cli.Count -ne 1) { throw 'Unexpected WezTerm archive layout' }
           ./tests/Exec.Tests.ps1 -WeztermDirectory $cli[0].DirectoryName
+          ./tests/Exec.Tests.ps1 -WeztermDirectory $cli[0].DirectoryName -SingleInteractiveClient -TakeoverSmoke
           # Includes retained-client Lua regressions in the pinned Lua runtime.
           ./tests/Run-Tests.ps1 -WeztermDirectory $cli[0].DirectoryName
       - name: Test client platform and peer contracts
@@ -61,6 +64,8 @@ jobs:
           ./tests/Peer.Tests.ps1
           ./tests/NativeIdentity.Tests.ps1
           ./tests/MacProcess.Tests.ps1
+          ./tests/ClientLifecycle.Tests.ps1
+          ./tests/Ownership.Tests.ps1
       - name: Test Kettlebridge OS contracts
         shell: pwsh
         run: ./tests/Kettlebridge.Tests.ps1 -OsContracts

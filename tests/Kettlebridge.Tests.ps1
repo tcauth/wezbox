@@ -78,7 +78,7 @@ function Invoke-TestLauncher([string]$Launcher, [string[]]$Arguments) {
         $process.Dispose()
     }
 }
-$objects = @(); $client = $null; $page = $null; $echo = $null; $mux = $null
+$objects = @(); $client = $null; $page = $null; $echo = $null; $mux = $null; $ipcRoot = $null
 $oldTarget = $env:WEZBOX_TEST_TARGET; $oldLoggedOut = $env:WEZBOX_TEST_LOGGED_OUT
 try {
     Protect-WezboxDirectory $scratch
@@ -519,11 +519,21 @@ function Get-WezboxKettlebridgeCredential {
         $mux.Kill(); $mux.WaitForExit(); $mux.Dispose(); $mux=$null
         Assert (-not (Test-WezboxPort $muxPort)) 'Task-owned mux leaves no listener'
     }
+    Write-Host 'Kettlebridge OS checkpoint: bounded approval IPC'
     Add-Type -Path "$source/lib/ClientEvents.cs"
-    $events=[WezboxClientEvents]::new(('wezbox-'+[guid]::NewGuid().ToString('N')),330)
+    $ipcEndpoint = 'wezbox-' + [guid]::NewGuid().ToString('N')
+    if ($platform.isMacOS) {
+        # .NET expands bare pipe names beneath TMPDIR/CoreFxPipe_. The sibling
+        # notification endpoint can exceed Darwin's 104-byte path bound there.
+        $ipcRoot = '/tmp/wkb-' + [guid]::NewGuid().ToString('N')
+        Protect-WezboxDirectory $ipcRoot
+        $ipcEndpoint = Join-Path $ipcRoot 'bridge'
+    }
+    $events=[WezboxClientEvents]::new($ipcEndpoint,330)
     try { Assert ($null -ne $events) 'Kettlebridge IPC waits for bounded phone approval without changing frame schema' } finally { $events.Dispose() }
     Reject { [WezboxClientEvents]::new('unused',331) } 'IPC approval timeout is bounded'
     Reject { [WezboxPipeBridge]::Run('unused','unused',341) } 'Bridge approval timeout is bounded'
+    Write-Host 'Kettlebridge OS checkpoint: fresh optional setup'
     $setup = & (Get-Module Kettlebridge) {
         param($Scratch,$Source,$Tools)
         $script:testTools=$Tools; $script:toolCalls=0
@@ -542,6 +552,14 @@ function Get-WezboxKettlebridgeCredential {
     Assert (-not (Test-Path "$scratch/setup/profiles/Second/profile.json")) 'New target creation does not fabricate a legacy profile'
     Write-Host "PASS: $script:checks Kettlebridge checks (including opt-in OS contracts)"
 }
+catch {
+    # GitHub's script wrapper otherwise hides the failing source line behind
+    # its invocation. Preserve exact fixture context before finally teardown.
+    Write-Host "Kettlebridge OS failure: $($_.Exception.Message)"
+    Write-Host $_.ScriptStackTrace
+    Write-Host $_.InvocationInfo.PositionMessage
+    throw
+}
 finally {
     if ($client) { if (-not $client.HasExited) { $client.Kill() }; $client.Dispose() }
     if ($mux) {
@@ -552,5 +570,6 @@ finally {
     if ($page) { $page.Dispose() }; if ($echo) { $echo.Dispose() }
     foreach ($o in $objects) { $o.Dispose() }
     $env:WEZBOX_TEST_TARGET=$oldTarget; $env:WEZBOX_TEST_LOGGED_OUT=$oldLoggedOut
+    if ($ipcRoot -and (Test-Path -LiteralPath $ipcRoot)) { Remove-Item -LiteralPath $ipcRoot -Recurse -Force }
     if (Test-Path $scratch) { Remove-Item $scratch -Recurse -Force }
 }

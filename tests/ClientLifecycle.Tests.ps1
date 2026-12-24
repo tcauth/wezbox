@@ -9,9 +9,12 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $SourceRoot = [IO.Path]::GetFullPath($SourceRoot)
-if (-not $Scratch) { $Scratch = [IO.Path]::GetTempPath() }
-$testRoot = Join-Path ([IO.Path]::GetFullPath($Scratch)) ('wezbox-client-lifecycle-' + [guid]::NewGuid().ToString('N'))
-$null = New-Item -ItemType Directory -Path $testRoot
+if (-not $Scratch) { $Scratch = if ($IsMacOS) { '/tmp' } else { [IO.Path]::GetTempPath() } }
+$testRoot = Join-Path ([IO.Path]::GetFullPath($Scratch)) ('wcl-' + [guid]::NewGuid().ToString('N'))
+if ($IsMacOS) {
+    [IO.Directory]::CreateDirectory($testRoot,
+        [IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite -bor [IO.UnixFileMode]::UserExecute) | Out-Null
+} else { $null = New-Item -ItemType Directory -Path $testRoot }
 $shell = [Environment]::ProcessPath
 $script:checks = 0
 $script:children = [Collections.Generic.List[object]]::new()
@@ -83,7 +86,9 @@ function New-TestOwner {
     return $owner
 }
 function New-TestServer {
-    $server = [WezboxClientEvents]::new('wezbox-client-lifecycle-' + [guid]::NewGuid().ToString('N'))
+    $endpoint = if ($IsMacOS) { Join-Path $testRoot ('p-' + [guid]::NewGuid().ToString('N').Substring(0, 8)) }
+        else { 'wezbox-client-lifecycle-' + [guid]::NewGuid().ToString('N') }
+    $server = [WezboxClientEvents]::new($endpoint)
     $script:events.Add($server)
     return $server
 }
@@ -112,6 +117,7 @@ function Complete-TestHello {
     $hello = Get-TestRequest $Server $Bridge
     Assert ($hello.Hello -and $hello.Id -eq 0 -and $hello.ClientPid -eq $Bridge.Id -and
         $hello.Started -eq $Bridge.Started -and $hello.Socket -ceq 'isolated-test.sock') 'Owned bridge preserves the existing hello IPC identity'
+    Assert ($Server.BindBridge($hello)) 'Validated local bridge hello binds notification identity'
     $hello.Complete('{"request":0,"ok":true}')
 }
 function Stop-TestOwner {
@@ -154,6 +160,13 @@ if ($DefaultName -eq 'True') {
         Assert ($frame[0] -ceq "[$state] WezBox - Test") "$state keeps exact banner formatting and normalizes case/whitespace"
         Assert ($frame[1].Length -gt 0) "$state has a bounded status hint"
     }
+    $displaced = [WezboxConnectionStatus]::GetFrame('Test', ' displaced ', 120, 2)
+    Assert ($displaced[0] -ceq 'Disconnected because another client signed in.') 'DISPLACED normalizes and shows the exact disconnection reason'
+    Assert ($displaced[1] -ceq 'Ctrl+Shift+R: reconnect (confirmation required).') 'DISPLACED advertises only explicit confirmed recovery'
+    $ordinaryRequest = [WezboxPipeRequest]::Parse('{"request":1}')
+    Assert (-not $ordinaryRequest.Takeover) 'Local takeover defaults false for ordinary GUI recovery'
+    Assert ([WezboxPipeRequest]::Parse('{"request":1,"takeover":true}').Takeover) 'Local pipe schema preserves explicit takeover true'
+    Assert-Throws { [WezboxPipeRequest]::Parse('{"request":1,"takeover":"true"}') } 'Local takeover rejects non-boolean values'
     $ready = [WezboxConnectionStatus]::GetFrame('Test', 'READY', 120, 2)
     Assert ($ready[1] -ceq 'Connected. Use the remote terminal pane.') 'READY keeps its installed hint'
     $retry = [WezboxConnectionStatus]::GetFrame('Test', 'RETRYING', 120, 2)
@@ -264,6 +277,16 @@ public static class WezboxStatusTestDriver
         Assert ($controls.Contains("`e]1337;SetUserVar=wezbox_refresh=MQ==`a")) 'Refresh has its own capability for banner-only bridge compatibility'
         $encodedResult = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('{"request":7,"ok":true}'))
         Assert ($controls.Contains("`e]1337;SetUserVar=wezbox_result=$encodedResult`a")) 'OSC IPC results retain exact base64 framing'
+        $transportType = [WezboxPipeBridge].GetNestedType('BridgeTransport', [Reflection.BindingFlags]'NonPublic')
+        $transport = [Activator]::CreateInstance($transportType, @($status))
+        $null = $transportType.GetMethod('Displaced').Invoke($transport, @($true, 3L))
+        $null = $transportType.GetMethod('Set').Invoke($transport, @('READY'))
+        Assert ((Get-StatusField $status 'state') -ceq 'DISPLACED') 'Healthy local display frames cannot overwrite a displaced transport banner'
+        Assert ($captured.ToString().Contains("`e]1337;SetUserVar=wezbox_displaced=Mw==`a")) 'Distinct displacement OSC carries the ordered local notification token'
+        $null = $transportType.GetMethod('Displaced').Invoke($transport, @($false, 4L))
+        $null = $transportType.GetMethod('Displaced').Invoke($transport, @($true, 3L))
+        $null = $transportType.GetMethod('Set').Invoke($transport, @('READY'))
+        Assert ((Get-StatusField $status 'state') -ceq 'READY') 'Delayed older pushed displacement cannot overwrite confirmed newer clear'
         $failedOutput = [IO.StringWriter]::new()
         $failedOutput.Dispose()
         try {
@@ -285,6 +308,69 @@ public static class WezboxStatusTestDriver
         if ($null -ne $status) { $status.Dispose() }
         [Console]::SetOut($savedOutput)
         $captured.Dispose()
+    }
+
+    # Event-driven notification endpoint: bind the current real local process,
+    # latch before subscribing, authenticate PID/start/socket, and order clears.
+    $server = New-TestServer
+    $self = [Diagnostics.Process]::GetCurrentProcess()
+    $helloJson = @{ request = 0; hello = $true; pid = $PID; started = $self.StartTime.ToUniversalTime().Ticks; socket = 'isolated-test.sock' } | ConvertTo-Json -Compress
+    $requestPipe = [IO.Pipes.NamedPipeClientStream]::new('.', $server.PipeName, [IO.Pipes.PipeDirection]::InOut, [IO.Pipes.PipeOptions]::Asynchronous)
+    $notifyPipe = $null
+    $badNotify = $null
+    try {
+        $requestPipe.Connect(3000)
+        $bytes = [Text.Encoding]::UTF8.GetBytes($helloJson + "`n")
+        $requestPipe.Write($bytes)
+        $hello = Get-TestRequest $server ([pscustomobject]@{ Process = $self })
+        Assert ($server.BindBridge($hello)) 'Notification server binds observed peer PID plus creation time and socket'
+        $hello.Complete('{"request":0,"ok":true}')
+        $reader = [IO.StreamReader]::new($requestPipe)
+        Assert ($reader.ReadLine() -ceq '{"request":0,"ok":true}') 'Ownership-unmodified hello remains byte compatible'
+        $requestPipe.Dispose()
+        $server.NotifyDisplaced()
+        $server.NotifyDisplaced()
+        $badNotify = [IO.Pipes.NamedPipeClientStream]::new('.', $server.NotificationPipeName, [IO.Pipes.PipeDirection]::InOut, [IO.Pipes.PipeOptions]::Asynchronous)
+        $badNotify.Connect(3000)
+        $bytes = [Text.Encoding]::UTF8.GetBytes($helloJson.Replace('isolated-test.sock', 'spoofed.sock') + "`n")
+        $badNotify.Write($bytes)
+        $badRead = $badNotify.ReadAsync([byte[]]::new(1), 0, 1)
+        Assert ($badRead.Wait(3000) -and $badRead.Result -eq 0) 'Wrong socket notification peer receives no events'
+        $badNotify.Dispose()
+        $notifyPipe = [IO.Pipes.NamedPipeClientStream]::new('.', $server.NotificationPipeName, [IO.Pipes.PipeDirection]::InOut, [IO.Pipes.PipeOptions]::Asynchronous)
+        $notifyPipe.Connect(3000)
+        $bytes = [Text.Encoding]::UTF8.GetBytes($helloJson + "`n")
+        $notifyPipe.Write($bytes)
+        $notifyReader = [IO.StreamReader]::new($notifyPipe)
+        $pushed = $notifyReader.ReadLineAsync()
+        Assert ($pushed.Wait(3000)) 'Previously latched displacement arrives immediately after subscription without polling'
+        $event = $pushed.Result | ConvertFrom-Json
+        Assert ($event.displaced -and $event.revision -eq 1) 'Duplicate displaced signals are idempotent and preserve revision'
+        $nextPush = $notifyReader.ReadLineAsync()
+        Assert (-not $nextPush.Wait(100)) 'Idle notification connection emits no heartbeat traffic'
+        $server.ClearDisplaced()
+        Assert ($nextPush.Wait(3000)) 'Confirmed clear wakes the held notification connection'
+        $event = $nextPush.Result | ConvertFrom-Json
+        Assert (-not $event.displaced -and $event.revision -eq 2) 'Clear advances the ordered transport revision'
+        $requestPipe = [IO.Pipes.NamedPipeClientStream]::new('.', $server.PipeName, [IO.Pipes.PipeDirection]::InOut, [IO.Pipes.PipeOptions]::Asynchronous)
+        $requestPipe.Connect(3000)
+        $requestPipe.Write([Text.Encoding]::UTF8.GetBytes("{`"request`":9,`"takeover`":true}`n"))
+        $claim = Get-TestRequest $server ([pscustomobject]@{ Process = $self })
+        $claim.Complete('{"request":9,"ok":true}')
+        $reply = ([IO.StreamReader]::new($requestPipe)).ReadLine() | ConvertFrom-Json
+        Assert ($reply.ok -and -not $reply.displaced -and $reply.ownershipRevision -eq 2) 'Confirmed reply carries clear revision so delayed older pushes cannot win'
+        $requestPipe.Dispose()
+        Assert ($null -eq $server.TakeRequest()) 'Notification subscription never enqueues ownership claims'
+        $wait = [Threading.Tasks.Task]::Run([Action]$server.Wait)
+        $server.OwnershipChangedCallback.Invoke()
+        Assert ($wait.Wait(3000)) 'C# ownership changed callback wakes supervisor wait without PowerShell background callback'
+    }
+    finally {
+        if ($notifyPipe) { $notifyPipe.Dispose() }
+        if ($badNotify) { $badNotify.Dispose() }
+        $requestPipe.Dispose()
+        $self.Dispose()
+        $server.Dispose()
     }
 
     # Both compatible RunOwned overloads must watch owner exit independently of
@@ -322,12 +408,17 @@ public static class WezboxStatusTestDriver
         '{"status":"READY"}', '{"status":"unknown"}', '{"status":false}',
         '{"refresh":true}', '{"refresh":false}', '{"refresh":"true"}', '{"refresh":{}}',
         '{"status":"OFFLINE","refresh":true}', '{"request":123,"refresh":true}',
-        '{"request":124,"status":"READY"}'
+        '{"request":124,"status":"READY"}', '{"request":125,"status":"DISPLACED","takeover":true}',
+        '{"request":126,"refresh":true,"takeover":true}'
     )) { $bridge.Process.StandardInput.WriteLine($frame) }
     $bridge.Process.StandardInput.WriteLine('{"request":42,"restart":true}')
     $request = Get-TestRequest $server $bridge
-    Assert ($request.Id -eq 42 -and $request.Restart) 'Presentation-only status/resize frames never reach the IPC server'
+    Assert ($request.Id -eq 42 -and $request.Restart -and -not $request.Takeover) 'Presentation-only status/resize frames never reach the IPC server'
     $request.Complete('{"request":42,"ok":true}')
+    $bridge.Process.StandardInput.WriteLine('{"request":43,"takeover":true,"untrusted":"ignored"}')
+    $request = Get-TestRequest $server $bridge
+    Assert ($request.Id -eq 43 -and $request.Takeover -and -not $request.Restart) 'Bridge forwards explicit takeover only through parsed local request schema'
+    $request.Complete('{"request":43,"ok":true}')
     $bridge.Process.StandardInput.Close()
     $result = Get-ChildResult $bridge
     Assert ($result.ExitCode -eq 0) "Normal stdin EOF cancels the owner watcher cleanly: $($result.Error)"

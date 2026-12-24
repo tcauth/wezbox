@@ -164,6 +164,69 @@ They do not suspend the laptop or establish the cause of an unexplained live dro
 A real sleep/resume cycle and controlled energy measurements remain separate
 acceptance checks.
 
+### Optional single interactive client (source preview)
+
+This host-side option is **off by default**. With current source on the Windows
+x64 DevBox, opt in explicitly when provisioning a new host (or a stopped host
+in a planned maintenance window):
+
+```powershell
+.\setup-devbox.ps1 -Name Work -SingleInteractiveClient
+# Equivalent from a complete current checkout:
+.\install.ps1 -Role DevBox -Name Work -SingleInteractiveClient
+```
+
+Upgrade all connecting clients to the current Wezbox runtime first, then start a
+fresh connector/window. The pinned `v0.1.0` preview and direct legacy mux clients
+cannot connect to an enabled host. The bootstrap forwards the flag only when
+requested and rejects source versions that do not support it; use a current
+checkout or an explicitly reviewed supporting `-Ref`.
+
+The host keeps its advertised tunnel port, runs an authenticated ownership
+gateway there, and binds the native TLS mux to a separate private loopback port.
+The first client claims an unowned host. Startup otherwise only resumes the
+current owner using a persisted, non-secret local profile ID; a new device or a
+previously displaced launcher never silently evicts it.
+A displaced client shows **Disconnected because another client signed in.** It
+does not reclaim on launch, focus, wake or network recovery. Use **Ctrl+Shift+R**
+and confirm **Reconnect? This will disconnect the other client. Remote shells will keep
+running.** to take ownership back. Cancel leaves the other client connected.
+Only the previous interactive streams close; the mux and remote shells stay alive.
+
+Rerunning setup preserves an enabled host's setting and backend port, even when
+the flag is omitted or explicitly false. There is no implicit downgrade. Enabling
+an existing legacy host is refused **before host files, tools, runtime or
+certificates are changed** if its mux listener or managed Mux task is running.
+Setup never stops it or kills shells. Plan the maintenance window yourself after
+preserving any work; an ordinary rerun is not a live migration.
+
+Pairing stays schema 1 with optional, non-secret `singleInteractiveClient` boolean
+metadata. Legacy pairing remains accepted. Authenticated ALPN discovery is the
+server-authoritative protocol decision, including for Kettlebridge connections;
+no broker grant extension is needed. There is no fallback to direct legacy mux
+on an enabled host after an ownership/authentication error.
+
+This is managed-client coordination, **not a security boundary against the same
+user**: loopback listeners and local files remain accessible to that user.
+Authenticated headless exec streams use a separate role, do not claim/displace
+interactive ownership, and are not revoked by interactive takeover. That role
+must not be treated as isolation from a user who already has these credentials.
+
+Standalone mocked provisioning validation (including on an ARM64 laptop; it does
+not provision a host, install tools, or contact services):
+
+```powershell
+.\tests\TakeoverProvisioning.Tests.ps1
+.\tests\Ownership.Tests.ps1
+# Real, disposable localhost GUI and server (not a production DevBox):
+.\tests\Reconnect.Tests.ps1 -WeztermDirectory <installed-portable-directory> -SingleInteractiveClient -TakeoverOnly
+# Optional interactive-desktop acceptance: temporarily focuses only its own test
+# window, sends real confirmation/cancel keys, then restores prior foreground.
+.\tests\Reconnect.Tests.ps1 -WeztermDirectory <installed-portable-directory> -SingleInteractiveClient -TakeoverOnly -ConfirmTakeover
+# Headless execution must preserve the separate interactive owner:
+.\tests\Exec.Tests.ps1 -WeztermDirectory <installed-portable-directory> -SingleInteractiveClient
+```
+
 ### Optional Kettlebridge phone approval (source preview)
 
 The default commands above remain the legacy pairing/owner-login mode. An updated

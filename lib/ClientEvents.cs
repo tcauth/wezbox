@@ -15,6 +15,7 @@ public sealed class WezboxPipeRequest
 {
     public long Id { get; private set; }
     public bool Restart { get; private set; }
+    public bool Takeover { get; private set; }
     public bool Hello { get; private set; }
     public int ClientPid { get; private set; }
     public int PeerPid { get; internal set; }
@@ -33,6 +34,7 @@ public sealed class WezboxPipeRequest
             var request = new WezboxPipeRequest { Id = id };
             JsonElement value;
             if (root.TryGetProperty("restart", out value)) request.Restart = value.GetBoolean();
+            if (root.TryGetProperty("takeover", out value)) request.Takeover = value.GetBoolean();
             if (root.TryGetProperty("hello", out value)) request.Hello = value.GetBoolean();
             if (request.Hello)
             {
@@ -64,6 +66,32 @@ public sealed class WezboxClientEvents : IDisposable
     private readonly ConcurrentQueue<WezboxPipeRequest> requests = new ConcurrentQueue<WezboxPipeRequest>();
     private readonly CancellationTokenSource stop = new CancellationTokenSource();
     private readonly Task server;
+    private readonly Task notificationServer;
+    private TaskCompletionSource<bool> notificationChanged = NewNotificationSignal();
+    private bool displaced;
+    private long notificationRevision;
+    public Action OwnershipChangedCallback { get; private set; }
+    public string NotificationPipeName { get; private set; }
+
+    private static TaskCompletionSource<bool> NewNotificationSignal()
+    {
+        return new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    public void NotifyDisplaced() { SetDisplaced(true); }
+    public void ClearDisplaced() { SetDisplaced(false); }
+    private void SetDisplaced(bool value)
+    {
+        lock (bridgeLock)
+        {
+            if (Volatile.Read(ref disposed) != 0 || displaced == value) return;
+            displaced = value;
+            notificationRevision++;
+            TaskCompletionSource<bool> previous = notificationChanged;
+            notificationChanged = NewNotificationSignal();
+            previous.TrySetResult(true);
+        }
+    }
     private Process gui;
     private Process tunnel;
     private int disposed;
@@ -84,15 +112,31 @@ public sealed class WezboxClientEvents : IDisposable
         this.responseSeconds = responseSeconds;
         this.requireBridgeIdentity = requireBridgeIdentity;
         PipeName = endpoint;
-        // Construct before starting the background loop so startup/access errors
-        // fail the bootstrap rather than leave an invisible failed Task.
-        NamedPipeServerStream first = NewServer();
+        NotificationPipeName = GetNotificationPipeName(endpoint);
+        OwnershipChangedCallback = Signal;
+        // Construct both before background work so endpoint errors fail startup.
+        NamedPipeServerStream first = NewServer(PipeName);
+        NamedPipeServerStream notifications;
+        try { notifications = NewServer(NotificationPipeName); }
+        catch { first.Dispose(); throw; }
         server = Serve(first);
+        notificationServer = ServeNotifications(notifications);
     }
 
-    private NamedPipeServerStream NewServer()
+    public static string GetNotificationPipeName(string endpoint)
     {
-        return new NamedPipeServerStream(PipeName, PipeDirection.InOut, 1,
+        if (String.IsNullOrEmpty(endpoint)) throw new ArgumentException("Missing pipe endpoint.", nameof(endpoint));
+        string name = endpoint + "-notify";
+        // Darwin sockaddr_un.sun_path includes the terminating NUL. Keep the
+        // sibling inside the same private directory; never fall back to /tmp.
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX) && Encoding.UTF8.GetByteCount(name) >= 104)
+            throw new ArgumentException("Notification pipe endpoint is too long.", nameof(endpoint));
+        return name;
+    }
+
+    private NamedPipeServerStream NewServer(string endpoint)
+    {
+        return new NamedPipeServerStream(endpoint, PipeDirection.InOut, 1,
             PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly | PipeOptions.FirstPipeInstance,
             4096, 4096);
     }
@@ -216,6 +260,64 @@ public sealed class WezboxClientEvents : IDisposable
         await stream.FlushAsync(token).ConfigureAwait(false);
     }
 
+    private async Task ServeNotifications(NamedPipeServerStream pipe)
+    {
+        using (pipe)
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                bool accepted = false;
+                try
+                {
+                    await pipe.WaitForConnectionAsync(stop.Token).ConfigureAwait(false);
+                    accepted = true;
+                    WezboxPipeRequest hello;
+                    using (var read = CancellationTokenSource.CreateLinkedTokenSource(stop.Token))
+                    {
+                        read.CancelAfter(TimeSpan.FromSeconds(5));
+                        hello = WezboxPipeRequest.Parse(await ReadFrame(pipe, read.Token).ConfigureAwait(false));
+                        hello.PeerPid = GetPeerPid(pipe);
+                    }
+                    lock (bridgeLock)
+                    {
+                        if (!hello.Hello || bridgePid == 0 || hello.PeerPid != bridgePid || hello.ClientPid != bridgePid ||
+                            hello.Started != bridgeStarted || !String.Equals(hello.Socket, bridgeSocket, StringComparison.Ordinal) ||
+                            !IsLiveIdentity(bridgePid, bridgeStarted)) continue;
+                    }
+                    // Read waits only for EOF/invalid additional input. A notification
+                    // connection cannot enqueue recovery or takeover requests.
+                    Task<int> closed = pipe.ReadAsync(new byte[1], 0, 1, stop.Token);
+                    long sent = -1;
+                    while (!stop.IsCancellationRequested)
+                    {
+                        Task changedTask;
+                        bool current;
+                        long revision;
+                        lock (bridgeLock)
+                        {
+                            current = displaced;
+                            revision = notificationRevision;
+                            changedTask = notificationChanged.Task;
+                        }
+                        if (sent != revision)
+                        {
+                            await WriteFrame(pipe, JsonSerializer.Serialize(new { displaced = current, revision = revision }), stop.Token).ConfigureAwait(false);
+                            sent = revision;
+                        }
+                        if (await Task.WhenAny(closed, changedTask).ConfigureAwait(false) == closed) break;
+                    }
+                }
+                catch (Exception error) when (error is IOException || error is OperationCanceledException || error is JsonException ||
+                    error is ArgumentException || error is InvalidOperationException || error is KeyNotFoundException ||
+                    error is FormatException || error is OverflowException || error is DecoderFallbackException)
+                {
+                    // Malformed/unbound peers do not consume the latched event.
+                }
+                finally { if (accepted) pipe.Disconnect(); }
+            }
+        }
+    }
+
     private async Task Serve(NamedPipeServerStream pipe)
     {
         using (pipe)
@@ -244,6 +346,23 @@ public sealed class WezboxClientEvents : IDisposable
                     {
                         response.CancelAfter(TimeSpan.FromSeconds(responseSeconds));
                         string json = await request.Reply.Task.WaitAsync(response.Token).ConfigureAwait(false);
+                        lock (bridgeLock)
+                        {
+                            // Preserve legacy byte-for-byte replies until ownership
+                            // state first changes. Revisions order push vs reply races.
+                            if (notificationRevision > 0)
+                            {
+                                using (JsonDocument reply = JsonDocument.Parse(json))
+                                {
+                                    var fields = new Dictionary<string, object>();
+                                    foreach (JsonProperty property in reply.RootElement.EnumerateObject())
+                                        fields[property.Name] = property.Value.Clone();
+                                    fields["ownershipRevision"] = notificationRevision;
+                                    fields["displaced"] = displaced;
+                                    json = JsonSerializer.Serialize(fields);
+                                }
+                            }
+                        }
                         await WriteFrame(pipe, json, response.Token).ConfigureAwait(false);
                         // Disconnect discards unread buffered output on Windows.
                         // The client closes only after reading the complete LF
@@ -309,6 +428,7 @@ public sealed class WezboxClientEvents : IDisposable
         if (gui != null) gui.Exited -= OnExit;
         if (tunnel != null) tunnel.Exited -= OnExit;
         try { server.GetAwaiter().GetResult(); } catch (OperationCanceledException) { }
+        try { notificationServer.GetAwaiter().GetResult(); } catch (OperationCanceledException) { }
         changed.Dispose();
         stop.Dispose();
     }
@@ -338,6 +458,64 @@ public static class WezboxPipeBridge
             "\x1b]1337;SetUserVar=wezbox_refresh=MQ==\a" +
             "\x1b]1337;SetUserVar=wezbox_result=" +
             Convert.ToBase64String(Encoding.UTF8.GetBytes(json)) + "\a");
+    }
+
+    private sealed class BridgeTransport
+    {
+        private readonly object gate = new object();
+        private readonly WezboxConnectionStatus status;
+        private bool displaced;
+        private long revision = -1;
+        public BridgeTransport(WezboxConnectionStatus status) { this.status = status; }
+        public void Set(string state)
+        {
+            lock (gate) { status.Set(displaced ? "DISPLACED" : state); }
+        }
+        public void Displaced(bool value, long nextRevision)
+        {
+            lock (gate)
+            {
+                if (nextRevision < revision) return;
+                revision = nextRevision;
+                displaced = value;
+                if (!value) return;
+                status.Set("DISPLACED");
+                string token = nextRevision.ToString(CultureInfo.InvariantCulture);
+                status.WriteControl("\x1b]1337;SetUserVar=wezbox_displaced=" +
+                    Convert.ToBase64String(Encoding.UTF8.GetBytes(token)) + "\a");
+            }
+        }
+    }
+
+    private static async Task WatchNotifications(string endpoint, string hello, BridgeTransport transport, CancellationToken token)
+    {
+        try
+        {
+            using (var pipe = new NamedPipeClientStream(".", WezboxClientEvents.GetNotificationPipeName(endpoint),
+                PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly))
+            {
+                await pipe.ConnectAsync(3000, token).ConfigureAwait(false);
+                await WezboxClientEvents.WriteFrame(pipe, hello, token).ConfigureAwait(false);
+                while (!token.IsCancellationRequested)
+                {
+                    string text = await WezboxClientEvents.ReadFrame(pipe, token).ConfigureAwait(false);
+                    using (JsonDocument frame = JsonDocument.Parse(text))
+                    {
+                        JsonElement value, revision;
+                        if (frame.RootElement.TryGetProperty("displaced", out value) &&
+                            frame.RootElement.TryGetProperty("revision", out revision) &&
+                            revision.ValueKind == JsonValueKind.Number && revision.TryGetInt64(out long number) && number >= 0 &&
+                            (value.ValueKind == JsonValueKind.True || value.ValueKind == JsonValueKind.False))
+                            transport.Displaced(value.GetBoolean(), number);
+                    }
+                }
+            }
+        }
+        catch (Exception error) when (error is IOException || error is TimeoutException || error is OperationCanceledException ||
+            error is JsonException || error is ArgumentException || error is InvalidOperationException || error is DecoderFallbackException)
+        {
+            // Notification failure cannot manufacture a claim or clear a GUI latch.
+        }
     }
 
     private static Process OpenOwner(int ownerPid, long ownerStarted)
@@ -424,9 +602,15 @@ public static class WezboxPipeBridge
     private static void RunLoop(string pipeName, string socket, int responseSeconds, WezboxConnectionStatus status)
     {
         using (Process self = Process.GetCurrentProcess())
+        using (var stopNotifications = new CancellationTokenSource())
         {
-            string next = JsonSerializer.Serialize(new { request = 0, hello = true,
+            string hello = JsonSerializer.Serialize(new { request = 0, hello = true,
                 pid = self.Id, started = self.StartTime.ToUniversalTime().Ticks, socket = socket });
+            string next = hello;
+            var transport = new BridgeTransport(status);
+            Task notifications = null;
+            try
+            {
             while (next != null)
             {
                 long id = 0;
@@ -444,7 +628,7 @@ public static class WezboxPipeBridge
                             // complete a request, or affect reconnect/backoff state.
                             if (hasStatus && display.ValueKind == JsonValueKind.String)
                             {
-                                try { status.Set(display.GetString()); }
+                                try { transport.Set(display.GetString()); }
                                 catch (ArgumentException) { /* Ignore unknown display states. */ }
                             }
                             if (hasRefresh && refresh.ValueKind == JsonValueKind.True) status.Refresh();
@@ -454,13 +638,24 @@ public static class WezboxPipeBridge
                     }
                     WezboxPipeRequest request = WezboxPipeRequest.Parse(next);
                     id = request.Id;
-                    if (!request.Hello) status.Set("CONNECTING");
-                    string result = Exchange(pipeName, next, responseSeconds);
+                    if (!request.Hello) transport.Set("CONNECTING");
+                    // Forward only the parsed local schema, not arbitrary fields
+                    // from pane stdin. No OSC event can invoke this local action.
+                    string outgoing = request.Hello ? hello : JsonSerializer.Serialize(new {
+                        request = request.Id, restart = request.Restart, takeover = request.Takeover });
+                    string result = Exchange(pipeName, outgoing, responseSeconds);
                     using (JsonDocument reply = JsonDocument.Parse(result))
                     {
-                        JsonElement ok;
-                        if (reply.RootElement.TryGetProperty("ok", out ok) && ok.ValueKind == JsonValueKind.False)
-                            status.Set("RETRYING");
+                        JsonElement ok, displaced, revision;
+                        bool succeeded = reply.RootElement.TryGetProperty("ok", out ok) && ok.ValueKind == JsonValueKind.True;
+                        long number = reply.RootElement.TryGetProperty("ownershipRevision", out revision) &&
+                            revision.TryGetInt64(out long parsedRevision) ? parsedRevision : 0;
+                        if (reply.RootElement.TryGetProperty("displaced", out displaced) && displaced.ValueKind == JsonValueKind.True)
+                            transport.Displaced(true, number);
+                        else if (succeeded && request.Takeover) transport.Displaced(false, number);
+                        else if (!succeeded) transport.Set("RETRYING");
+                        if (request.Hello && succeeded && notifications == null)
+                            notifications = WatchNotifications(pipeName, hello, transport, stopNotifications.Token);
                     }
                     // READY is reported by Lua only after actual domain attachment.
                     Emit(result, status);
@@ -470,12 +665,18 @@ public static class WezboxPipeBridge
                     error is InvalidOperationException || error is FormatException ||
                     error is KeyNotFoundException || error is OverflowException || error is DecoderFallbackException)
                 {
-                    status.Set("RETRYING");
+                    transport.Set("RETRYING");
                     Emit(JsonSerializer.Serialize(new { request = id, ok = false,
                         error = "Local connection helper is unavailable or received an invalid message." }), status);
                 }
                 // GUI generates tiny frames; cap accidental pasted input too.
                 next = ReadConsoleFrame();
+            }
+            }
+            finally
+            {
+                stopNotifications.Cancel();
+                if (notifications != null) notifications.GetAwaiter().GetResult();
             }
         }
     }
@@ -639,6 +840,11 @@ public sealed class WezboxConnectionStatus : IDisposable
             case "OFFLINE": hint = "Connection is offline. Reconnect to try again."; break;
             default: hint = "Waiting for the remote connection."; break;
         }
+        if (normalized == "DISPLACED")
+        {
+            heading = "Disconnected because another client signed in.";
+            hint = "Ctrl+Shift+R: reconnect (confirmation required).";
+        }
         if (rows == 1) return new string[] { Truncate(heading, width) };
         return new string[] { Truncate(heading, width), Truncate(hint, width) };
     }
@@ -651,6 +857,7 @@ public sealed class WezboxConnectionStatus : IDisposable
         if (String.Equals(candidate, "RETRYING", StringComparison.OrdinalIgnoreCase)) return "RETRYING";
         if (String.Equals(candidate, "READY", StringComparison.OrdinalIgnoreCase)) return "READY";
         if (String.Equals(candidate, "OFFLINE", StringComparison.OrdinalIgnoreCase)) return "OFFLINE";
+        if (String.Equals(candidate, "DISPLACED", StringComparison.OrdinalIgnoreCase)) return "DISPLACED";
         throw new ArgumentException("Unknown connection state.", "state");
     }
 

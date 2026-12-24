@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$WeztermDirectory)
+param([string]$WeztermDirectory, [switch]$SingleInteractiveClient, [switch]$TakeoverSmoke)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -297,6 +297,7 @@ $shell = (Get-Process -Id $PID).Path
 $script:execOwned = [Collections.Generic.List[object]]::new()
 $script:execEnvironment = @{}
 $mux = $null; $endpoint = $null; $tunnel = $null; $transport = $null; $unrelatedPane = $null
+$ownershipGateway = $null; $inspectionOwnership = $null; $interactiveOwner = $null
 $remoteIdentityPaths = [Collections.Generic.List[string]]::new()
 $eventId = 'wezbox-exec-gui-' + [guid]::NewGuid().ToString('N')
 $eventMonitor = $false
@@ -500,25 +501,41 @@ try {
     $endpoint = [WezboxExecTestTlsEndpoint]::new($muxSocket, $certificates, $username)
     $fakeTunnel = Join-Path $scratch 'fake-tunnel.exe'
     Invoke-WezboxNative (Join-Path $env:SystemRoot 'Microsoft.NET/Framework64/v4.0.30319/csc.exe') @('/nologo', '/target:exe', "/out:$fakeTunnel", (Join-Path $PSScriptRoot 'ConnectionFixture.cs')) | Out-Null
-    $script:execEnvironment.WEZBOX_TEST_TARGET = [string]$endpoint.Port
+    $advertisedPort = $endpoint.Port
+    if ($SingleInteractiveClient) {
+        if (-not ('WezboxOwnershipServer' -as [type])) { Add-Type -Path "$source/lib/Ownership.cs" }
+        $ownershipGateway = [WezboxOwnershipServer]::new(0, $endpoint.Port, "$certificates/ca.pem",
+            "$certificates/server.pem", "$certificates/server-key.pem", $username, "$scratch/owner.json")
+        $advertisedPort = $ownershipGateway.Port
+        $interactiveOwner = [WezboxOwnershipClient]::new($advertisedPort, $certificates, $null)
+        Assert-Exec ($interactiveOwner.EnsureConnected($false)) 'First interactive client claims empty fixture host'
+    }
+    $script:execEnvironment.WEZBOX_TEST_TARGET = [string]$advertisedPort
     $profileDirectory = Join-Path $root 'profiles/Fixture'
     Protect-WezboxDirectory "$profileDirectory/certs"
     foreach ($name in @('ca.pem', 'client.pem', 'client-key.pem')) { Copy-Item -LiteralPath "$certificates/$name" -Destination "$profileDirectory/certs/$name" }
     $profile = [pscustomobject]@{ name = 'Fixture'; role = 'laptop'; port = 9879; tunnelId = 'fixture'; devtunnel = $fakeTunnel
         weztermDirectory = $binaries; pwsh = $shell; username = $username }
+    if ($SingleInteractiveClient) { $profile | Add-Member -NotePropertyName singleInteractiveClient -NotePropertyValue $true }
     Save-WezboxJson "$profileDirectory/profile.json" $profile
     # Only this parent-process environment value is needed by the genuine tunnel
     # seam used for independent fixture inspection. Restore it in finally.
     $oldTarget = [Environment]::GetEnvironmentVariable('WEZBOX_TEST_TARGET')
     $oldLoggedOut = [Environment]::GetEnvironmentVariable('WEZBOX_TEST_LOGGED_OUT')
-    $env:WEZBOX_TEST_TARGET = [string]$endpoint.Port; $env:WEZBOX_TEST_LOGGED_OUT = '0'
+    $env:WEZBOX_TEST_TARGET = [string]$advertisedPort; $env:WEZBOX_TEST_LOGGED_OUT = '0'
     $tunnelDirectory = Join-Path $scratch 'inspection-tunnel'
     Protect-WezboxDirectory $tunnelDirectory
     $tunnel = Start-WezboxClientTunnel $profile $tunnelDirectory
     $script:execOwned.Add([pscustomobject]@{ process = $tunnel.process; pid = $tunnel.process.Id; ticks = $tunnel.process.StartTime.ToUniversalTime().Ticks
         executable = $fakeTunnel; stdout = $null; stderr = $null; outTask = $null; errTask = $null })
     $clientSocket = Join-Path $scratch 'client.sock'
-    $transport = [WezboxExecTransport]::new($clientSocket, $tunnel.port, "$certificates/ca.pem", "$certificates/client.pem", "$certificates/client-key.pem")
+    $inspectionPort = $tunnel.port
+    if ($SingleInteractiveClient) {
+        $inspectionOwnership = [WezboxOwnershipClient]::new($tunnel.port, $certificates, $null, $true)
+        Assert-Exec ($inspectionOwnership.EnsureConnected($false)) 'Inspection headless transport does not claim GUI ownership'
+        $inspectionPort = $inspectionOwnership.Port
+    }
+    $transport = [WezboxExecTransport]::new($clientSocket, $inspectionPort, "$certificates/ca.pem", "$certificates/client.pem", "$certificates/client-key.pem")
     $initialPanes = @(Get-ExecFixturePanes)
     Assert-Exec ($initialPanes.Count -ge 0) 'Fresh real pinned mux protocol list works through production tunnel and authenticated transport'
     # Native Windows mux may start a default shell on startup. These panes belong
@@ -594,6 +611,14 @@ switch -CaseSensitive ($args[0]) {
     Assert-ExecBytes ([Convert]::FromBase64String($multipage.receipt.stdout)) $expectedLarge 'Multi-page result reconstructs all 102400 arbitrary bytes exactly'
     Assert-ExecBytes ([Convert]::FromBase64String($multipage.receipt.stderr)) ([byte[]]@(255,0,254)) 'Multi-page result preserves independent binary stderr'
     Assert-ExecPaneCleanup $unrelatedPane
+    if ($TakeoverSmoke) {
+        if (-not $SingleInteractiveClient) { throw '-TakeoverSmoke requires -SingleInteractiveClient.' }
+        Assert-Exec ($interactiveOwner.State -eq 'Ready' -and $interactiveOwner.EnsureConnected($false)) 'Headless smoke preserves original interactive owner'
+        Watch-ExecGui
+        Assert-Exec ($script:freshGui.Count -eq 0) "Owned headless smoke starts no fresh GUI process (observed: $($script:freshGui | ConvertTo-Json -Compress); baseline: $($guiBaseline | ConvertTo-Json -Compress))"
+        Write-Host "PASS: $script:execChecks headless ownership smoke checks including exact 100KiB delivery and active interactive owner"
+        return
+    }
     $workingDirectory = Join-Path $scratch 'cwd space 雪'
     Protect-WezboxDirectory $workingDirectory
     $cwdResult = Invoke-ExecFixture @('--json', '--cwd', $workingDirectory, '--', $shell, '-NoProfile', '-File', $probe, 'cwd')
@@ -736,12 +761,21 @@ function Get-WezboxKettlebridgeCredential {
         $record = Get-Content -LiteralPath $recordFile.FullName -Raw | ConvertFrom-Json
         Assert-Exec ($record.profile -ceq 'Fixture' -and $record.id -cmatch '^[a-f0-9]{32}$' -and $record.state -notin @('submitting', 'submitted')) 'Local receipts have stable ID/profile and a resolved or explicit uncertain outcome'
     }
+    if ($SingleInteractiveClient) {
+        Assert-Exec ($interactiveOwner.State -eq 'Ready') 'Headless commands preserve existing interactive ownership'
+        Assert-Exec ($interactiveOwner.EnsureConnected($false)) 'Original GUI owner still resumes after all headless invocations'
+    }
     Watch-ExecGui
     if ($eventMonitor) {
         Assert-Exec (@(Get-Event -SourceIdentifier $eventId -ErrorAction SilentlyContinue).Count -eq 0) 'OS process-start observer recorded no fresh WezTerm GUI starts'
     }
-    Assert-Exec ($script:freshGui.Count -eq 0) 'No fresh WezTerm GUI PID/start-time pair was observed during real fixture execution'
+    Assert-Exec ($script:freshGui.Count -eq 0) "No fresh WezTerm GUI PID/start-time pair was observed during real fixture execution (observed: $($script:freshGui | ConvertTo-Json -Compress))"
     Write-Host "PASS: $script:execChecks exec checks including real pinned Windows CLI/mux, fixture mTLS, production tunnel/dispatcher/runner; no native Windows TLS listener or live service used"
+}
+catch {
+    # Preserve the primary assertion when a later owned-file cleanup also fails.
+    Write-Host "Headless fixture failure: $($_.Exception.Message)"
+    throw
 }
 finally {
     if (Get-Variable oldTarget -ErrorAction SilentlyContinue) { $env:WEZBOX_TEST_TARGET = $oldTarget; $env:WEZBOX_TEST_LOGGED_OUT = $oldLoggedOut }
@@ -753,6 +787,9 @@ finally {
     }
     foreach ($identityPath in $remoteIdentityPaths) { Stop-ExecRemoteIdentity $identityPath }
     if ($transport) { $transport.Dispose() }
+    if ($inspectionOwnership) { $inspectionOwnership.Dispose() }
+    if ($interactiveOwner) { $interactiveOwner.Dispose() }
+    if ($ownershipGateway) { $ownershipGateway.Dispose() }
     # Stop ONLY processes this suite started, after checking PID, creation ticks,
     # and executable. Stopping the owned mux closes its own unrelated test pane.
     for ($i = $script:execOwned.Count - 1; $i -ge 0; $i--) {
