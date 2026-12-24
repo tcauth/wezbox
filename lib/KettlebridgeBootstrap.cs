@@ -121,7 +121,21 @@ public sealed class WezboxLanRelay : IDisposable
         ExpiresAt = Iso(this.deadline);
         key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var request = new CertificateRequest("CN=wezbox-pairing", key, HashAlgorithmName.SHA256);
-        certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), this.deadline.AddMinutes(1));
+        var created = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), this.deadline.AddMinutes(1));
+        if (OperatingSystem.IsWindows())
+        {
+            // SChannel cannot serve TLS with an in-memory (ephemeral) key. Reload it as a
+            // non-persisted user key, which Windows deletes when the certificate is disposed.
+            byte[] pfx = created.Export(X509ContentType.Pkcs12);
+            try
+            {
+#pragma warning disable SYSLIB0057
+                certificate = new X509Certificate2(pfx, (string)null, X509KeyStorageFlags.UserKeySet);
+#pragma warning restore SYSLIB0057
+            }
+            finally { CryptographicOperations.ZeroMemory(pfx); created.Dispose(); }
+        }
+        else certificate = created;
         Pin = Encode(SHA256.HashData(certificate.RawData));
         listener = new TcpListener(ip, 0);
         listener.Start(MaxConnections);
