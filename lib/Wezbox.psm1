@@ -102,7 +102,13 @@ function Get-WezboxMacLaptopTools {
     }
     foreach ($binary in @('wezterm', 'wezterm-gui')) {
         $actual = Invoke-WezboxNative (Join-Path $directory $binary) @('--version')
-        if ($actual -cnotmatch ('\A(?:wezterm|wezterm-gui) ' + [regex]::Escape($Version) + '\z')) {
+        # The official macOS 20240203-110809-5046fc22 wezterm-gui omits its version info and
+        # prints this fixed string instead; the co-located wezterm CLI check pins the build.
+        $knownUnversionedGui = $binary -ceq 'wezterm-gui' -and
+            $actual -ceq 'wezterm-gui someone forgot to call assign_version_info' -and
+            $Version -ceq '20240203-110809-5046fc22'
+        if (-not $knownUnversionedGui -and
+            $actual -cnotmatch ('\A(?:wezterm|wezterm-gui) ' + [regex]::Escape($Version) + '\z')) {
             throw "The macOS $binary must be the pinned WezTerm $Version build; found: $actual"
         }
     }

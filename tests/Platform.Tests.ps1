@@ -144,6 +144,16 @@ try {
         Write-WezboxText (Join-Path $tools 'wezterm') 'wezterm wrong-version'
         Assert-Throws { Get-WezboxMacLaptopTools $version -WeztermDirectories @($tools) -Devtunnel $tunnel } 'Reject a mismatched CLI version' 'pinned WezTerm'
         Write-WezboxText (Join-Path $tools 'wezterm') "wezterm $version"
+        # The official macOS 20240203 wezterm-gui prints a fixed placeholder instead of its version.
+        $unversionedGui = 'wezterm-gui someone forgot to call assign_version_info'
+        Write-WezboxText (Join-Path $tools 'wezterm-gui') $unversionedGui
+        $resolved = Get-WezboxMacLaptopTools $version -WeztermDirectories @($tools) -Devtunnel $tunnel
+        Assert ($resolved.directory -ceq $tools) 'Accept the official unversioned 20240203 macOS GUI when the CLI matches'
+        Assert-Throws { Get-WezboxMacLaptopTools '20230712-072601-f4abf8fd' -WeztermDirectories @($tools) -Devtunnel $tunnel } 'Accept the unversioned GUI only for the 20240203 pin' 'pinned WezTerm'
+        Write-WezboxText (Join-Path $tools 'wezterm') 'wezterm someone forgot to call assign_version_info'
+        Assert-Throws { Get-WezboxMacLaptopTools $version -WeztermDirectories @($tools) -Devtunnel $tunnel } 'Still require a versioned CLI with the unversioned GUI' 'pinned WezTerm'
+        Write-WezboxText (Join-Path $tools 'wezterm') "wezterm $version"
+        Write-WezboxText (Join-Path $tools 'wezterm-gui') "wezterm-gui $version"
         Assert-Throws { Get-WezboxMacLaptopTools $version -WeztermDirectories @($tools) -Devtunnel "$tools/missing" } 'Reject an absent Dev Tunnel CLI' 'No login or download'
     }
     finally {
