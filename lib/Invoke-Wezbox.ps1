@@ -22,6 +22,7 @@ Import-Module "$PSScriptRoot\Wezbox.psm1" -Force -DisableNameChecking
 $root = Split-Path $PSScriptRoot -Parent
 # PowerShell -File does not bind GNU double-hyphen switches as bool parameters.
 $flags = @($ExtraArguments | Where-Object { $null -ne $_ })
+if ($Name -like '--*') { $flags = @($Name) + @($Connection | Where-Object { $_ }) + $flags; $Name = $null; $Connection = $null }
 if ($Connection -like '--*') { $flags = @($Connection) + $flags; $Connection = $null }
 for ($i = 0; $i -lt $flags.Count; $i++) {
     switch -CaseSensitive ($flags[$i]) {
@@ -47,7 +48,7 @@ if ($MacWorker -and (-not $platform.isMacOS -or $Mode -ne 'Connect' -or $Name -i
 if ($platform.isMacOS -and $Mode -eq 'Connect' -and $Name -ne 'list') {
     if (-not $Kettlebridge) { throw 'The experimental macOS client requires --kettlebridge.' }
     if ($Name -ne 'stop') {
-        Assert-WezboxName $Name
+        if ($Name) { Assert-WezboxName $Name }
         if (-not ('WezboxProcessJob' -as [type])) { Add-Type -Path "$PSScriptRoot/ProcessJob.cs" }
         $shell = (Get-Process -Id $PID).Path
         if (-not $MacWorker) {
@@ -55,9 +56,10 @@ if ($platform.isMacOS -and $Mode -eq 'Connect' -and $Name -ne 'list') {
             $launcherIdentity = (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks
             $info = [Diagnostics.ProcessStartInfo]::new($shell)
             $info.UseShellExecute = $false
-            $arguments = @('-NoLogo', '-NoProfile', '-File', $PSCommandPath, '-Name', $Name,
+            $arguments = @('-NoLogo', '-NoProfile', '-File', $PSCommandPath,
                 '-Kettlebridge', '-MacWorker', '-LauncherPid', [string]$PID,
                 '-LauncherStarted', [string]$launcherIdentity, '-MacEndpointRoot', $endpointRoot)
+            if ($Name) { $arguments += @('-Name', $Name) }
             if ($Broker) { $arguments += @('-Broker', $Broker) }
             foreach ($argument in $arguments) { $info.ArgumentList.Add($argument) }
             $worker = $null
@@ -88,6 +90,8 @@ if ($platform.isMacOS -and $Mode -eq 'Connect' -and $Name -ne 'list') {
 }
 $profile = $null
 $stop = $false
+$bootstrap = $null
+try {
 if ($Mode -eq 'Connect') {
     if ($Name -eq 'list') {
         $profiles = Join-Path $root 'profiles'
@@ -102,6 +106,22 @@ if ($Mode -eq 'Connect') {
     }
     $stop = $Name -eq 'stop'
     if ($stop) { $Name = $Connection }
+    if ($Kettlebridge -and -not $Name -and -not $stop) {
+        if ($Broker) { throw 'A broker override requires an explicit target name.' }
+        Import-Module "$PSScriptRoot/Kettlebridge.psm1" -DisableNameChecking
+        Import-Module "$PSScriptRoot/KettlebridgeBootstrap.psm1" -DisableNameChecking
+        $bootstrap = Start-WezboxKettlebridgeBootstrap $root
+        $Name = $bootstrap.selection.target
+        $Broker = $bootstrap.selection.origin
+        # Never silently change a saved profile to a different instance with the same target name.
+        $existing = Join-Path $root "profiles/$Name/kettlebridge/profile.json"
+        foreach ($path in @($root, (Join-Path $root 'profiles'), (Join-Path $root "profiles/$Name"),
+            (Join-Path $root "profiles/$Name/kettlebridge"), $existing)) { Assert-WezboxNotLink $path }
+        if (Test-Path -LiteralPath $existing) {
+            $saved = Get-Content -LiteralPath $existing -Raw | ConvertFrom-Json
+            if ($saved.broker -cne $Broker) { throw 'A saved target has this name on another broker. Use an explicit named profile instead; no profile was overwritten.' }
+        }
+    }
     Assert-WezboxName $Name
     if ($Kettlebridge) {
         if ($platform.isMacOS -and $stop) {
@@ -246,7 +266,10 @@ try {
     $savedIdentity = @{ pid = $PID; started = $connectorStarted }
     if ($platform.isMacOS) { $savedIdentity.endpointRoot = [WezboxProcessJob]::MacEndpointRoot }
     Save-WezboxJson $pidFile $savedIdentity
-    if ($Kettlebridge) { $session = New-WezboxKettlebridgeSession $profile $directory $ProfilePath }
+    if ($Kettlebridge) {
+        $session = New-WezboxKettlebridgeSession $profile $directory $ProfilePath
+        $session.bootstrap = $bootstrap
+    }
     $tunnel = Start-WezboxClientTunnel $profile $directory -Session $session
     $client = $tunnel.process
     [WezboxDiagnostics]::Write('tunnel', 'started', $client.Id)
@@ -393,3 +416,5 @@ finally {
     }
     $mutex.Dispose()
 }
+}
+finally { if ($bootstrap -and $bootstrap.page) { $bootstrap.page.Dispose() } }

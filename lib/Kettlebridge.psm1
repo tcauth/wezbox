@@ -69,7 +69,7 @@ function New-WezboxKettlebridgeSession {
         }
         else { Write-WezboxText $keyPath $key.ExportPkcs8PrivateKeyPem() }
         if ($key.KeySize -ne 3072) { throw 'Kettlebridge requires an RSA-3072 key.' }
-        return @{ key = $key; profile = $Profile; directory = $Directory; profilePath = $ProfilePath; grant = $null
+        return @{ key = $key; profile = $Profile; directory = $Directory; profilePath = $ProfilePath; grant = $null; bootstrap = $null
             credentialProvider = { param($Current) Get-WezboxKettlebridgeCredential $Current }
             request = { param($Origin, $Route, $Body) [WezboxKettlebridge]::Post($Origin, $Route, $Body) }
             now = { [DateTimeOffset]::UtcNow }; wait = { Start-Sleep -Seconds 1 }
@@ -130,6 +130,10 @@ function Get-WezboxKettlebridgeSafeCategory {
 function Get-WezboxKettlebridgeCredential {
     param($Session)
     $profile = $Session.profile
+    # The optional bootstrap extension must not change legacy session shapes.
+    $bootstrap = $null
+    if ($Session -is [Collections.IDictionary]) { $bootstrap = $Session['bootstrap'] }
+    elseif ($Session.PSObject.Properties['bootstrap']) { $bootstrap = $Session.bootstrap }
     $receipt = $null
     $page = $null
     $acknowledged = $false
@@ -157,7 +161,12 @@ function Get-WezboxKettlebridgeCredential {
         $receipt = ConvertFrom-WezboxKettlebridgeJson $text
         $projection = @{ target = $profile.target; code = $receipt.code; approvalUrl = $receipt.approvalUrl; state = 'pending'; expiresAt = $receipt.expiresAt }
         $stage = 'local-page'
-        $page = & $Session.showPage $projection
+        if ($bootstrap) {
+            Import-Module "$PSScriptRoot/KettlebridgeBootstrap.psm1" -DisableNameChecking
+            Publish-WezboxKettlebridgeBootstrapRequest $bootstrap $receipt $profile.broker $profile.target
+            $page = $bootstrap.page
+        }
+        else { $page = & $Session.showPage $projection }
         $stage = 'poll'
         $pendingDeadline = [WezboxKettlebridge]::Deadline($receipt.expiresAt)
         $activeDeadline = $pendingDeadline
@@ -212,6 +221,7 @@ function Get-WezboxKettlebridgeCredential {
             if ($reply.state -cne $phase) { $boundaryRetried = $false }
             $phase = $reply.state
             $activeDeadline = $deadline
+            if ($bootstrap) { $projection.approvalUrl = '' }
             $projection.state = $reply.state
             $projection.expiresAt = $activeDeadline.ToString('o')
             $stage = 'local-page'
@@ -250,6 +260,10 @@ function Get-WezboxKettlebridgeCredential {
     }
     finally {
         if ($page) { $page.Dispose() }
+        if ($bootstrap) {
+            $bootstrap.page.Dispose()
+            $Session.bootstrap = $null
+        }
         if ($receipt -and -not $acknowledged) {
             try { Invoke-WezboxKettlebridgeRequest $Session 'cancel' (Get-WezboxKettlebridgeProof $Session $receipt 'cancel') | Out-Null } catch { }
         }
@@ -257,10 +271,12 @@ function Get-WezboxKettlebridgeCredential {
 }
 
 function Install-WezboxKettlebridgeLaptop {
-    param([string]$Name, [string]$Broker, [string]$InstallRoot, [string]$SourceRoot, [switch]$NoConnect)
+    param([string]$Name, [string]$Broker, [string]$InstallRoot, [string]$SourceRoot, [switch]$NoConnect, [switch]$PhoneSelect)
     Assert-WezboxLaptopSetup -Kettlebridge -NoConnect:$NoConnect
-    if (-not $Name) { $Name = Read-Host 'Local Kettlebridge target name' }
-    Assert-WezboxName $Name
+    if ($PhoneSelect -and ($Name -or $Broker)) { throw '-PhoneSelect cannot be combined with a target or broker override.' }
+    if (-not $Name -and -not $PhoneSelect) { $Name = Read-Host 'Local Kettlebridge target name' }
+    if (-not $PhoneSelect) { Assert-WezboxName $Name }
+    if ($Broker -and -not $Name) { throw 'A broker override requires an explicit target name.' }
     Initialize-WezboxRoot $InstallRoot
     Protect-WezboxDirectory $InstallRoot
     $tools = Get-WezboxTools $InstallRoot $SourceRoot -Laptop
@@ -269,8 +285,12 @@ function Install-WezboxKettlebridgeLaptop {
         schema = 1; role = 'laptop'; weztermDirectory = $tools.directory
         devtunnel = $tools.devtunnel; pwsh = $tools.pwsh
     }
-    Get-WezboxKettlebridgeProfile $InstallRoot $Name $Broker $tools | Out-Null
+    if ($Name) { Get-WezboxKettlebridgeProfile $InstallRoot $Name $Broker $tools | Out-Null }
     Write-Host "Installed optional mode. Connect with: wezbox $Name --kettlebridge"
     if ((Get-WezboxPlatform).isMacOS) { Write-Host 'Experimental macOS client: real GUI/phone acceptance must be verified on your Mac.' }
-    if (-not $NoConnect) { & $tools.pwsh -NoProfile -File "$InstallRoot/lib/Invoke-Wezbox.ps1" $Name '--kettlebridge' }
+    if (-not $NoConnect) {
+        $arguments = @('-NoProfile', '-File', "$InstallRoot/lib/Invoke-Wezbox.ps1", '-Kettlebridge')
+        if ($Name) { $arguments += @('-Name', $Name) }
+        & $tools.pwsh @arguments
+    }
 }

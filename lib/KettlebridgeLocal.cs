@@ -269,7 +269,8 @@ public sealed class WezboxKettlebridgePage : IDisposable
         Url = "http://" + host + "/";
         _ = Serve();
     }
-    // Only the native caller passes the closed nonsecret status projection.
+    // Only the native caller passes this closed projection: display status or a
+    // short-lived bootstrap QR capability, never broker credentials or private keys.
     public void SetStatus(string json) { status = json; }
     async Task Serve()
     {

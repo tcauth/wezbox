@@ -6,10 +6,12 @@ param(
     [Security.SecureString]$PairingPassword,
     [switch]$NoConnect,
     [switch]$Kettlebridge,
-    [string]$Broker
+    [string]$Broker,
+    [switch]$PhoneSelect
 )
 
 $ErrorActionPreference = 'Stop'
+if ($PhoneSelect -and -not $Kettlebridge) { throw '-PhoneSelect requires -Kettlebridge.' }
 . "$PSScriptRoot/lib/Bootstrap.ps1"
 Assert-WezboxLaptopSetup -Kettlebridge:$Kettlebridge -NoConnect:$NoConnect
 if (-not $InstallRoot) { $InstallRoot = Get-WezboxDefaultRoot }
@@ -17,7 +19,7 @@ Enter-WezboxPowerShell -Script $PSCommandPath -Parameters $PSBoundParameters -In
 Import-Module "$PSScriptRoot/lib/Wezbox.psm1" -Force -DisableNameChecking
 if ($Kettlebridge) {
     Import-Module "$PSScriptRoot\lib\Kettlebridge.psm1" -Force -DisableNameChecking
-    Install-WezboxKettlebridgeLaptop -Name $Name -Broker $Broker -InstallRoot $InstallRoot -SourceRoot $PSScriptRoot -NoConnect:$NoConnect
+    Install-WezboxKettlebridgeLaptop -Name $Name -Broker $Broker -InstallRoot $InstallRoot -SourceRoot $PSScriptRoot -NoConnect:$NoConnect -PhoneSelect:$PhoneSelect
     return
 }
 if ($Broker) { throw '-Broker requires -Kettlebridge.' }
