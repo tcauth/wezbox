@@ -417,4 +417,7 @@ finally {
     $mutex.Dispose()
 }
 }
-finally { if ($bootstrap -and $bootstrap.page) { $bootstrap.page.Dispose() } }
+finally {
+    if ($bootstrap -and $bootstrap.page) { $bootstrap.page.Dispose() }
+    if ($bootstrap -and $bootstrap.lan) { $bootstrap.lan.Dispose() }
+}

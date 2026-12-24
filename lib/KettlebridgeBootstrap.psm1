@@ -22,7 +22,8 @@ function Get-WezboxPairingRelay([string]$Root) {
             $relay = $settings.origin
         }
     }
-    if (-not $relay) { throw 'Configure WEZBOX_PAIRING_RELAY or pairing-relay.json once with your deployed HTTPS pairing relay. No public relay is configured by default.' }
+    # No relay configured: pair over the local network instead (see Start-WezboxKettlebridgeBootstrap).
+    if (-not $relay) { return $null }
     return [WezboxBootstrap]::Origin($relay)
 }
 function Read-WezboxBootstrapProjection($Session, [string]$Text) {
@@ -56,31 +57,50 @@ function Read-WezboxBootstrapProjection($Session, [string]$Text) {
 function Start-WezboxKettlebridgeBootstrap {
     param([string]$Root)
     $relay = Get-WezboxPairingRelay $Root
+    # Without a relay the desktop answers the phone itself on its private network address.
+    # Resolve that address first so its prerequisite message is shown as-is.
+    $address = if ($relay) { $null } elseif ($env:WEZBOX_LAN_ADDRESS) { [string][WezboxLanRelay]::Address($env:WEZBOX_LAN_ADDRESS) } else { [WezboxLanRelay]::PickAddress() }
     $id = [WezboxKettlebridge]::Encode([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
     $reader = [WezboxKettlebridge]::Encode([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
     $writer = [WezboxKettlebridge]::Encode([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
-    $session = @{ relay = $relay; id = $id; reader = $reader; deadline = $null; selection = $null; page = $null
+    $session = @{ relay = $relay; id = $id; reader = $reader; deadline = $null; selection = $null; page = $null; lan = $null
         now = { [DateTimeOffset]::UtcNow }; wait = { Start-Sleep -Seconds 1 }
         request = { param($S, $Operation, $Body) [WezboxBootstrap]::Request($S.relay, $S.id, $S.reader, $Operation, $Body) } }
     $created = $false
     try {
-        $body = @{ id = $id; reader = $reader; writer = $writer } | ConvertTo-Json -Compress
-        # An exact create retry uses the same identities, never a new uncertain allocation.
-        try { $text = & $session.request $session 'create' $body }
-        catch { $text = & $session.request $session 'create' $body }
-        [WezboxKettlebridge]::Json($text) | Out-Null
-        $receipt = ConvertFrom-WezboxKettlebridgeJson $text
-        Assert-WezboxBootstrapFields $receipt @('version', 'id', 'expiresAt')
-        $deadline = [WezboxKettlebridge]::Deadline($receipt.expiresAt)
-        $now = & $session.now
-        if ($receipt.version -ne 1 -or $receipt.id -cne $id -or $deadline -le $now -or $deadline -gt $now.AddSeconds(185)) { throw 'Invalid pairing receipt.' }
+        if ($relay) {
+            $body = @{ id = $id; reader = $reader; writer = $writer } | ConvertTo-Json -Compress
+            # An exact create retry uses the same identities, never a new uncertain allocation.
+            try { $text = & $session.request $session 'create' $body }
+            catch { $text = & $session.request $session 'create' $body }
+            [WezboxKettlebridge]::Json($text) | Out-Null
+            $receipt = ConvertFrom-WezboxKettlebridgeJson $text
+            Assert-WezboxBootstrapFields $receipt @('version', 'id', 'expiresAt')
+            $deadline = [WezboxKettlebridge]::Deadline($receipt.expiresAt)
+            $now = & $session.now
+            if ($receipt.version -ne 1 -or $receipt.id -cne $id -or $deadline -le $now -or $deadline -gt $now.AddSeconds(185)) { throw 'Invalid pairing receipt.' }
+            $expiresAt = $receipt.expiresAt
+            $qr = @{ version = 1; relay = $relay; id = $id; writer = $writer } | ConvertTo-Json -Compress
+        }
+        else {
+            # Same projection contract as a relay, served in process; the QR pins its TLS certificate.
+            $session.lan = [WezboxLanRelay]::new($address, $id, $writer, (& $session.now).AddSeconds(180))
+            $session.relay = $session.lan.Relay
+            $session.request = { param($S, $Operation, $Body)
+                if ($Operation -ceq 'poll') { return $S.lan.Projection() }
+                if ($Operation -ceq 'request') { return $S.lan.Publish($Body) }
+                throw 'Invalid pairing operation.' }
+            $expiresAt = $session.lan.ExpiresAt
+            $deadline = [WezboxKettlebridge]::Deadline($expiresAt)
+            $qr = @{ version = 2; relay = $session.lan.Relay; pin = $session.lan.Pin; id = $id; writer = $writer } | ConvertTo-Json -Compress
+        }
         $session.deadline = $deadline
-        $qr = @{ version = 1; relay = $relay; id = $id; writer = $writer } | ConvertTo-Json -Compress
         $url = 'wezbox://pair#' + [WezboxKettlebridge]::Encode([Text.Encoding]::UTF8.GetBytes($qr))
-        $projection = @{ target = 'Choose an instance in Teacup'; code = ''; state = 'pending'; expiresAt = $receipt.expiresAt; approvalUrl = $url }
+        $projection = @{ target = 'Choose an instance in Teacup'; code = ''; state = 'pending'; expiresAt = $expiresAt; approvalUrl = $url }
         $session.page = [WezboxKettlebridgePage]::new("$PSScriptRoot/kettlebridge.html", "$PSScriptRoot/kettlebridge-qr-1.4.4.js",
             "$PSScriptRoot/kettlebridge-app.js", ($projection | ConvertTo-Json -Compress))
         Write-Host 'Select an instance in Teacup, choose Connect WezBox, and scan the QR. Do not share the pairing QR.'
+        if ($session.lan) { Write-Host "Local pairing at $address. Keep your phone on the same network." }
         Write-Host $session.page.Url
         if ((Get-WezboxPlatform).isMacOS) { Invoke-WezboxNative '/usr/bin/open' @($session.page.Url) | Out-Null }
         else { Start-Process $session.page.Url | Out-Null }
@@ -94,8 +114,16 @@ function Start-WezboxKettlebridgeBootstrap {
         }
         throw 'Phone selection expired.'
     }
-    catch { throw 'Kettlebridge bootstrap failed or expired. Check your configured relay and start a fresh QR.' }
-    finally { if (-not $created -and $session.page) { $session.page.Dispose() } }
+    catch {
+        $hint = if ($relay) { 'Check your configured relay' } else { 'Check that your phone is on the same network' }
+        throw "Kettlebridge bootstrap failed or expired. $hint and start a fresh QR."
+    }
+    finally {
+        if (-not $created) {
+            if ($session.page) { $session.page.Dispose() }
+            if ($session.lan) { $session.lan.Dispose() }
+        }
+    }
 }
 function Publish-WezboxKettlebridgeBootstrapRequest {
     param($Bootstrap, $Receipt, [string]$Origin, [string]$Target)

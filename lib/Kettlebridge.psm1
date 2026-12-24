@@ -262,6 +262,7 @@ function Get-WezboxKettlebridgeCredential {
         if ($page) { $page.Dispose() }
         if ($bootstrap) {
             $bootstrap.page.Dispose()
+            if ($bootstrap.lan) { $bootstrap.lan.Dispose() }
             $Session.bootstrap = $null
         }
         if ($receipt -and -not $acknowledged) {

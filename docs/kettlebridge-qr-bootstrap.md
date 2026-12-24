@@ -44,6 +44,31 @@ HTTPS DNS roots without a path, query, user information or explicit port.
 Without configuration, the client reports the prerequisite before creating a
 pairing; it does not invent an endpoint or fall back to another account.
 
+### Local pairing (no relay)
+
+If no relay is configured, `wezbox --kettlebridge` pairs over the local network
+instead of failing. The desktop itself answers the two phone routes of the relay
+contract below (read the projection, write the selection) for that one pairing,
+so the rest of the flow is unchanged. The phone must reach the laptop directly:
+the same Wi-Fi, or a shared private network such as Tailscale.
+
+- The listener binds one private IPv4 address (RFC 1918 or `100.64.0.0/10`) on an
+  ephemeral port, never a public or loopback address. The address is the
+  default-route source address, else the first private interface with a gateway;
+  override it with `WEZBOX_LAN_ADDRESS`.
+- Each pairing generates a fresh self-signed ECDSA P-256 certificate. The QR is
+  version 2, `{version:2,relay,pin,id,writer}`, where `relay` is
+  `https://<ip>:<port>` and `pin` is the base64url SHA-256 of that certificate.
+  Teacup accepts TLS only for that exact certificate, so another device on the
+  network cannot read the capability or substitute a selection.
+- The listener serves only `GET /v1/wezbox/pairings/<id>` and
+  `POST /v1/wezbox/pairings/<id>/selection` with the QR's writer capability,
+  rejects `Origin`/`Cookie`, caps connections, requests and sizes, returns `410`
+  after the 180-second deadline and stops when the pairing completes or fails.
+  Request publication happens in process.
+- Client isolation (common on guest and corporate Wi-Fi) blocks local pairing;
+  use the explicit `wezbox <target> --kettlebridge` or a relay there.
+
 For subsequent connections, the existing explicit command remains available:
 `wezbox <target> --kettlebridge`. Bare `wezbox --kettlebridge` intentionally
 starts fresh phone selection, rather than silently choosing a remembered host.
