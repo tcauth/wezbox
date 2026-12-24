@@ -490,7 +490,7 @@ function Install-WezboxRuntime {
         Protect-WezboxDirectory (Join-Path $InstallRoot $directory)
     }
     foreach ($file in @('Wezbox.psm1', 'Bootstrap.ps1', 'Platform.ps1', 'Invoke-Wezbox.ps1', 'ProcessJob.cs', 'MacWatchdog.ps1',
-            'Connection.cs', 'ClientEvents.cs', 'RetainedClient.lua', 'Kettlebridge.psm1', 'KettlebridgeLocal.cs',
+            'Connection.cs', 'ClientEvents.cs', 'RetainedClient.lua', 'Kettlebridge.psm1', 'KettlebridgeLocal.cs', 'KettlebridgeBootstrap.psm1', 'KettlebridgeBootstrap.cs',
             'WezboxCommand.ps1', 'Exec.ps1', 'Exec.psm1', 'ExecRunner.ps1', 'ExecTransport.cs',
             'kettlebridge.html', 'kettlebridge-app.js', 'kettlebridge-qr-1.4.4.js', 'kettlebridge-qr.LICENSE')) {
         $from = [IO.Path]::GetFullPath("$SourceRoot/lib/$file")

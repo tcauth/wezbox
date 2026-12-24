@@ -8,6 +8,19 @@ approval. No RDP or SSH server needed.
 Laptop WezTerm -- mutual TLS over Dev Tunnel --> headless WezTerm mux --> PowerShell 7
 ```
 
+## Phone-selected Kettlebridge connection
+
+With current Teacup and the companion Kettlebridge pairing relay configured,
+run **`wezbox --kettlebridge`**. Choose an already paired instance in Teacup,
+scan the laptop QR, select its registered target, compare the code and approve.
+No per-instance broker URL or target needs to be entered on the laptop.
+
+The relay must be deployed behind HTTPS and configured once through
+`WEZBOX_PAIRING_RELAY` or `pairing-relay.json`; **no public relay is deployed or
+assumed by this code**. Existing `wezbox <target> --kettlebridge --broker <origin>`
+and saved named connections remain supported. See the [bootstrap contract,
+setup and limitations](docs/kettlebridge-qr-bootstrap.md).
+
 ## Install
 
 The pinned `v0.1.0` preview supports Windows x64 on both machines. The current
