@@ -174,6 +174,7 @@ function Get-WezboxKettlebridgeCredential {
     $receipt = $null
     $page = $null
     $acknowledged = $false
+    $failure = $null
     $stage = 'grant-validation'
     try {
         if ($Session.grant -and [WezboxKettlebridge]::Deadline($Session.grant.expiresAt) -gt (& $Session.now).AddSeconds(5)) {
@@ -293,13 +294,18 @@ function Get-WezboxKettlebridgeCredential {
     }
     catch {
         # Never render an exception that could contain decrypted grant material.
-        throw "Kettlebridge approval failed or expired (stage=$stage; code=$(Get-WezboxKettlebridgeSafeCategory $_)). No owner login or account switch was attempted."
+        $failure = "Kettlebridge approval failed or expired (stage=$stage; code=$(Get-WezboxKettlebridgeSafeCategory $_)). No owner login or account switch was attempted."
+        throw $failure
     }
     finally {
         if ($page) { $page.Dispose() }
         if ($bootstrap) {
-            $bootstrap.page.Dispose()
-            if ($bootstrap.lan) { $bootstrap.lan.Dispose() }
+            Import-Module "$PSScriptRoot/KettlebridgeBootstrap.psm1" -DisableNameChecking
+            if ($failure) { Close-WezboxKettlebridgeBootstrap $bootstrap (Get-WezboxPairingFailureCode $failure) $failure }
+            else {
+                Write-WezboxPairingLog $bootstrap 'approved'
+                Close-WezboxKettlebridgeBootstrap $bootstrap
+            }
             $Session.bootstrap = $null
         }
         if ($receipt -and -not $acknowledged) {

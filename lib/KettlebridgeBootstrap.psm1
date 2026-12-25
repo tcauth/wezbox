@@ -26,6 +26,58 @@ function Get-WezboxPairingRelay([string]$Root) {
     if (-not $relay) { return $null }
     return [WezboxBootstrap]::Origin($relay)
 }
+# Local pairing diagnostics: logs/pairing.log under the installation, rotated at 1 MiB.
+# Entries carry public metadata only (addresses, broker origin, target, comparison code, states).
+function Initialize-WezboxPairingLog([string]$Root) {
+    try {
+        $directory = Join-Path $Root 'logs'
+        Assert-WezboxNotLink $directory
+        Protect-WezboxDirectory $directory
+        $path = Join-Path $directory 'pairing.log'
+        Assert-WezboxNotLink $path
+        if ((Test-Path -LiteralPath $path) -and (Get-Item -LiteralPath $path).Length -gt 1MB) {
+            Move-Item -LiteralPath $path -Destination "$path.1" -Force
+        }
+        return $path
+    }
+    catch { return $null }
+}
+function Write-WezboxPairingLog($Bootstrap, [string]$Message) {
+    $path = if ($Bootstrap -is [Collections.IDictionary]) { $Bootstrap['log'] }
+        elseif ($Bootstrap -and $Bootstrap.PSObject.Properties['log']) { $Bootstrap.log }
+    if ($path) { [WezboxPairingLog]::Append($path, "laptop $Message") }
+}
+# The fixed reason vocabulary the phone understands; never exception text.
+function Get-WezboxPairingFailureCode([string]$Message) {
+    if ($Message -clike '*saved target has this name on another broker*') { return 'target-conflict' }
+    if ($Message -clike '*Install prerequisites first*') { return 'setup-required' }
+    if ($Message -clike '*is already running*') { return 'already-connected' }
+    if ($Message -cmatch 'stage=(?:request-build|request-create|receipt-validation); code=(?:network|tls|timeout)\)') { return 'broker-unreachable' }
+    if ($Message -cmatch 'stage=(?:request-build|request-create|receipt-validation);') { return 'broker-refused' }
+    return 'laptop-error'
+}
+# Ends a bootstrap. On failure before the phone has the broker request, the local listener tells
+# the phone why (bounded wait for its next poll) before it closes. Idempotent.
+function Close-WezboxKettlebridgeBootstrap {
+    param($Bootstrap, [string]$Failure, [string]$Detail, [int]$WaitMilliseconds = 10000)
+    if (-not $Bootstrap) { return }
+    try {
+        if ($Failure) {
+            Write-WezboxPairingLog $Bootstrap "failed reason=$Failure detail=$Detail"
+            if ($Bootstrap.lan -and -not $Bootstrap.lan.Published -and $Bootstrap.lan.Fail($Failure)) {
+                Write-Host 'Telling the phone why pairing failed...'
+                # Short waits keep Ctrl+C responsive.
+                $seen = $false
+                for ($waited = 0; -not $seen -and $waited -lt $WaitMilliseconds; $waited += 250) { $seen = $Bootstrap.lan.WaitFailureSeen(250) }
+                Write-WezboxPairingLog $Bootstrap "failure-delivered=$($seen.ToString().ToLowerInvariant())"
+            }
+        }
+    }
+    finally {
+        if ($Bootstrap.page) { $Bootstrap.page.Dispose() }
+        if ($Bootstrap.lan) { $Bootstrap.lan.Dispose() }
+    }
+}
 function Read-WezboxBootstrapProjection($Session, [string]$Text) {
     [WezboxKettlebridge]::Json($Text) | Out-Null
     $value = ConvertFrom-WezboxKettlebridgeJson $Text
@@ -64,6 +116,7 @@ function Start-WezboxKettlebridgeBootstrap {
     $reader = [WezboxKettlebridge]::Encode([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
     $writer = [WezboxKettlebridge]::Encode([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
     $session = @{ relay = $relay; id = $id; reader = $reader; deadline = $null; selection = $null; page = $null; lan = $null
+        log = (Initialize-WezboxPairingLog $Root)
         now = { [DateTimeOffset]::UtcNow }; wait = { Start-Sleep -Seconds 1 }
         request = { param($S, $Operation, $Body) [WezboxBootstrap]::Request($S.relay, $S.id, $S.reader, $Operation, $Body) } }
     $created = $false
@@ -75,6 +128,7 @@ function Start-WezboxKettlebridgeBootstrap {
             catch { $text = & $session.request $session 'create' $body }
             [WezboxKettlebridge]::Json($text) | Out-Null
             $receipt = ConvertFrom-WezboxKettlebridgeJson $text
+            Write-WezboxPairingLog $session "bootstrap mode=relay relay=$relay"
             Assert-WezboxBootstrapFields $receipt @('version', 'id', 'expiresAt')
             $deadline = [WezboxKettlebridge]::Deadline($receipt.expiresAt)
             $now = & $session.now
@@ -84,7 +138,8 @@ function Start-WezboxKettlebridgeBootstrap {
         }
         else {
             # Same projection contract as a relay, served in process; the QR pins its TLS certificate.
-            $session.lan = [WezboxLanRelay]::new($address, $id, $writer, (& $session.now).AddSeconds(180))
+            Write-WezboxPairingLog $session "bootstrap mode=lan address=$address"
+            $session.lan = [WezboxLanRelay]::new($address, $id, $writer, (& $session.now).AddSeconds(180), $session.log)
             $session.relay = $session.lan.Relay
             $session.request = { param($S, $Operation, $Body)
                 if ($Operation -ceq 'poll') { return $S.lan.Projection() }
@@ -109,12 +164,14 @@ function Start-WezboxKettlebridgeBootstrap {
             $reply = Read-WezboxBootstrapProjection $session (& $session.request $session 'poll' $null)
             if ($reply.state -ceq 'waiting') { continue }
             $session.selection = $reply.selection
+            Write-WezboxPairingLog $session "selection origin=$($reply.selection.origin) target=$($reply.selection.target)"
             $created = $true
             return $session
         }
         throw 'Phone selection expired.'
     }
     catch {
+        Write-WezboxPairingLog $session "bootstrap-ended error=$($_.Exception.GetType().Name) message=$($_.Exception.Message)"
         $hint = if ($relay) { 'Check your configured relay' } else { 'Check that your phone is on the same network' }
         throw "Kettlebridge bootstrap failed or expired. $hint and start a fresh QR."
     }
@@ -137,5 +194,6 @@ function Publish-WezboxKettlebridgeBootstrapRequest {
         $value.request.expiresAt -cne $Receipt.expiresAt) { throw 'Pairing publication changed.' }
     $Bootstrap.page.SetStatus((@{ target = $Target; code = $Receipt.code; state = 'pending'; expiresAt = $Receipt.expiresAt;
         approvalUrl = '' } | ConvertTo-Json -Compress))
+    Write-WezboxPairingLog $Bootstrap "request-published target=$Target code=$($Receipt.code)"
     Write-Host "Approve $Target in Teacup. Compare $($Receipt.code)."
 }

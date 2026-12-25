@@ -91,6 +91,24 @@ public static class WezboxBootstrap
 // read and write-once selection) for exactly one short-lived pairing, on one private IPv4
 // address, over TLS with an ephemeral self-signed certificate whose SHA-256 is pinned by the QR.
 // It carries the same public discovery metadata as a relay; KBW1 credentials stay on the broker path.
+// Pairing diagnostics: one local append-only file shared by the desktop flow and the LAN
+// listener's threads. Callers pass only public metadata, never ids, capabilities or grants.
+public static class WezboxPairingLog
+{
+    static readonly object gate = new object();
+    public static void Append(string path, string line)
+    {
+        if (string.IsNullOrEmpty(path)) return;
+        try
+        {
+            lock (gate)
+                File.AppendAllText(path, DateTimeOffset.UtcNow.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture) +
+                    " " + line.Replace('\r', ' ').Replace('\n', ' ') + "\n");
+        }
+        catch { }
+    }
+}
+
 public sealed class WezboxLanRelay : IDisposable
 {
     const int MaxConnections = 4, MaxRequests = 600, HeadLimit = 8192, BodyLimit = 1024;
@@ -104,16 +122,20 @@ public sealed class WezboxLanRelay : IDisposable
     readonly byte[] authorization;
     readonly string id;
     readonly DateTimeOffset deadline;
-    string origin, target, requestId, code, requestExpiresAt;
-    int requests;
+    readonly string logPath;
+    readonly ManualResetEventSlim failureSeen = new ManualResetEventSlim(false);
+    string origin, target, requestId, code, requestExpiresAt, failure;
+    int requests, polls;
+    string lastPoll;
     bool disposed;
 
     public string Relay { get; }
     public string Pin { get; }
     public string ExpiresAt { get; }
 
-    public WezboxLanRelay(string address, string id, string writer, DateTimeOffset deadline)
+    public WezboxLanRelay(string address, string id, string writer, DateTimeOffset deadline, string logPath = null)
     {
+        this.logPath = logPath;
         var ip = Address(address);
         this.id = WezboxBootstrap.Id(id);
         authorization = Encoding.ASCII.GetBytes("Bearer " + WezboxBootstrap.Id(writer));
@@ -140,6 +162,7 @@ public sealed class WezboxLanRelay : IDisposable
         listener = new TcpListener(ip, 0);
         listener.Start(MaxConnections);
         Relay = "https://" + ip + ":" + ((IPEndPoint)listener.LocalEndpoint).Port.ToString(CultureInfo.InvariantCulture);
+        Log("listening relay=" + Relay + " expires=" + ExpiresAt);
         Task.Run(AcceptLoop);
     }
 
@@ -194,15 +217,16 @@ public sealed class WezboxLanRelay : IDisposable
                 json.WriteStartObject();
                 json.WriteNumber("version", 1);
                 json.WriteString("id", id);
-                json.WriteString("state", requestId != null ? "request" : origin != null ? "selected" : "waiting");
+                json.WriteString("state", failure != null ? "failed" : requestId != null ? "request" : origin != null ? "selected" : "waiting");
                 json.WriteString("expiresAt", ExpiresAt);
+                if (failure != null) json.WriteString("error", failure);
                 if (origin != null)
                 {
                     json.WriteStartObject("selection");
                     json.WriteString("origin", origin); json.WriteString("target", target);
                     json.WriteEndObject();
                 }
-                if (requestId != null)
+                if (requestId != null && failure == null)
                 {
                     json.WriteStartObject("request");
                     json.WriteString("origin", origin); json.WriteString("target", target);
@@ -227,13 +251,41 @@ public sealed class WezboxLanRelay : IDisposable
         lock (gate)
         {
             if (DateTimeOffset.UtcNow >= deadline) throw new InvalidDataException("Pairing expired.");
+            if (failure != null) throw new InvalidDataException("Pairing already failed.");
             if (origin == null || fields["origin"] != origin || fields["target"] != target) throw new InvalidDataException("Pairing selection mismatch.");
             if (requestId == null) { requestId = fields["requestId"]; code = fields["code"]; requestExpiresAt = fields["expiresAt"]; }
             else if (requestId != fields["requestId"] || code != fields["code"] || requestExpiresAt != fields["expiresAt"])
                 throw new InvalidDataException("Pairing request already published.");
         }
+        Log("request-published code=" + fields["code"]);
         return Projection();
     }
+
+    // True once the phone has the broker request; it then follows the broker, not this listener.
+    public bool Published { get { lock (gate) return requestId != null; } }
+
+    // Desktop-side: end the pairing with a short reason code the phone can show. Write-once;
+    // the code vocabulary is fixed by the caller and never carries exception text.
+    public bool Fail(string reason)
+    {
+        if (reason == null || !Regex.IsMatch(reason, @"\A[a-z][a-z-]{0,31}\z")) throw new ArgumentException("Invalid failure reason.");
+        lock (gate)
+        {
+            if (disposed || failure != null) return false;
+            failure = reason;
+        }
+        Log("failed reason=" + reason);
+        return true;
+    }
+
+    // Waits until a phone poll has received the failed projection.
+    public bool WaitFailureSeen(int milliseconds)
+    {
+        try { return failureSeen.Wait(milliseconds); }
+        catch (ObjectDisposedException) { return false; }
+    }
+
+    void Log(string line) => WezboxPairingLog.Append(logPath, "lan " + line);
 
     async Task AcceptLoop()
     {
@@ -242,17 +294,24 @@ public sealed class WezboxLanRelay : IDisposable
             TcpClient client;
             try { client = await listener.AcceptTcpClientAsync(stop.Token).ConfigureAwait(false); }
             catch { return; }
-            if (!slots.Wait(0)) { client.Dispose(); continue; }
+            string remote = Remote(client);
+            if (!slots.Wait(0)) { Log("busy remote=" + remote); client.Dispose(); continue; }
             _ = Task.Run(async () =>
             {
-                try { await Serve(client).ConfigureAwait(false); }
-                catch { }
+                try { await Serve(client, remote).ConfigureAwait(false); }
+                catch (Exception e) { if (!stop.IsCancellationRequested) Log("connection-error remote=" + remote + " type=" + e.GetType().Name); }
                 finally { client.Dispose(); slots.Release(); }
             });
         }
     }
 
-    async Task Serve(TcpClient client)
+    static string Remote(TcpClient client)
+    {
+        try { return client.Client.RemoteEndPoint?.ToString() ?? "unknown"; }
+        catch { return "unknown"; }
+    }
+
+    async Task Serve(TcpClient client, string remote)
     {
         using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop.Token))
         using (var tls = new SslStream(client.GetStream(), false))
@@ -296,39 +355,75 @@ public sealed class WezboxLanRelay : IDisposable
                 await tls.ReadExactlyAsync(body, timeout.Token).ConfigureAwait(false);
             }
             if (headers.ContainsKey("Transfer-Encoding")) { await Reply(tls, 400, null, timeout.Token); return; }
-            var (status, json) = Handle(start[0], start[1], headers, body);
+            var (status, json) = Handle(start[0], start[1], headers, body, remote);
             await Reply(tls, status, json, timeout.Token).ConfigureAwait(false);
+            if (status == 200 && json != null && json.Contains("\"state\":\"failed\"", StringComparison.Ordinal))
+            {
+                if (!failureSeen.IsSet) Log("failure-delivered remote=" + remote);
+                failureSeen.Set();
+            }
         }
     }
 
-    (int, string) Handle(string method, string path, Dictionary<string, List<string>> headers, byte[] body)
+    (int, string) Handle(string method, string path, Dictionary<string, List<string>> headers, byte[] body, string remote)
     {
-        lock (gate) { if (++requests > MaxRequests) return (429, null); }
+        // Never log the path (it carries the pairing id), headers or the raw body.
+        string kind = method == "GET" ? "poll" : method == "POST" ? "selection" : "other";
+        var (status, json, note) = Route(method, path, headers, body);
+        if (kind == "poll" && status == 200)
+        {
+            string state = json != null && json.Contains("\"state\":\"", StringComparison.Ordinal)
+                ? json.Substring(json.IndexOf("\"state\":\"", StringComparison.Ordinal) + 9).Split('"')[0] : "?";
+            bool changed;
+            lock (gate) { polls++; changed = lastPoll != state; lastPoll = state; }
+            if (changed) Log("poll remote=" + remote + " status=200 state=" + state);
+        }
+        else Log(kind + " remote=" + remote + " status=" + status.ToString(CultureInfo.InvariantCulture) + (note == null ? "" : " " + note));
+        return (status, json);
+    }
+
+    (int, string, string) Route(string method, string path, Dictionary<string, List<string>> headers, byte[] body)
+    {
+        lock (gate) { if (++requests > MaxRequests) return (429, null, "reason=too-many-requests"); }
         string root = "/v1/wezbox/pairings/" + id;
         bool read = path == root, select = path == root + "/selection";
-        if (!read && !select) return (404, null);
-        if (headers.ContainsKey("Origin") || headers.ContainsKey("Cookie")) return (403, null);
+        if (!read && !select) return (404, null, "reason=unknown-path");
+        if (headers.ContainsKey("Origin") || headers.ContainsKey("Cookie")) return (403, null, "reason=browser-headers");
         if (!headers.TryGetValue("Authorization", out var auth) || auth.Count != 1 ||
-            !CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(auth[0]), authorization)) return (401, null);
-        if (DateTimeOffset.UtcNow >= deadline) return (410, null);
-        if (read) return method == "GET" && body.Length == 0 ? (200, Projection()) : (404, null);
-        if (method != "POST") return (404, null);
+            !CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(auth[0]), authorization)) return (401, null, "reason=bad-capability");
+        if (DateTimeOffset.UtcNow >= deadline) return (410, null, "reason=expired");
+        if (read) return method == "GET" && body.Length == 0 ? (200, Projection(), null) : (404, null, "reason=bad-method");
+        if (method != "POST") return (404, null, "reason=bad-method");
         if (!headers.TryGetValue("Content-Type", out var type) || type.Count != 1 ||
-            !Regex.IsMatch(type[0], @"\Aapplication/json(?:\s*;\s*charset=utf-8)?\z", RegexOptions.IgnoreCase)) return (415, null);
+            !Regex.IsMatch(type[0], @"\Aapplication/json(?:\s*;\s*charset=utf-8)?\z", RegexOptions.IgnoreCase)) return (415, null, "reason=content-type");
         Dictionary<string, string> fields;
         try
         {
             fields = Fields(new UTF8Encoding(false, true).GetString(body), "origin", "target");
-            WezboxBootstrap.Broker(fields["origin"]);
-            WezboxBootstrap.Name(fields["target"]);
         }
-        catch { return (400, null); }
+        catch { return (400, null, "reason=schema"); }
+        // origin and target are the public broker address and target name the phone chose.
+        string chosen = "origin=" + Safe(fields["origin"]) + " target=" + Safe(fields["target"]);
+        try { WezboxBootstrap.Broker(fields["origin"]); }
+        catch { return (400, null, "reason=origin-not-devtunnel " + chosen); }
+        try { WezboxBootstrap.Name(fields["target"]); }
+        catch { return (400, null, "reason=invalid-target " + chosen); }
         lock (gate)
         {
             if (origin == null) { origin = fields["origin"]; target = fields["target"]; }
-            else if (origin != fields["origin"] || target != fields["target"]) return (409, null);
+            else if (origin != fields["origin"] || target != fields["target"]) return (409, null, "reason=different-selection " + chosen);
         }
-        return (200, Projection());
+        return (200, Projection(), chosen);
+    }
+
+    // Log-safe rendering of phone-supplied text: printable ASCII, bounded.
+    static string Safe(string value)
+    {
+        if (value == null) return "-";
+        var text = new StringBuilder();
+        foreach (char c in value.Length > 80 ? value.Substring(0, 80) : value)
+            text.Append(c > ' ' && c < 127 ? c : '?');
+        return text.ToString();
     }
 
     static async Task Reply(SslStream tls, int status, string json, CancellationToken token)
@@ -369,7 +464,9 @@ public sealed class WezboxLanRelay : IDisposable
 
     public void Dispose()
     {
-        lock (gate) { if (disposed) return; disposed = true; }
+        int seen;
+        lock (gate) { if (disposed) return; disposed = true; seen = polls; }
+        Log("closed polls=" + seen.ToString(CultureInfo.InvariantCulture));
         stop.Cancel();
         try { listener.Stop(); } catch { }
         certificate.Dispose();
