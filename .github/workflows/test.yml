@@ -47,6 +47,7 @@ jobs:
         run: |
           ./tests/KettlebridgeBootstrap.Tests.ps1
           ./tests/LanPairing.Tests.ps1
+          ./tests/KettlebridgeProfile.Tests.ps1
           ./tests/Kettlebridge.Tests.ps1 -OsContracts
   macos-client:
     strategy:
@@ -69,4 +70,5 @@ jobs:
         run: |
           ./tests/KettlebridgeBootstrap.Tests.ps1
           ./tests/LanPairing.Tests.ps1
+          ./tests/KettlebridgeProfile.Tests.ps1
           ./tests/Kettlebridge.Tests.ps1 -OsContracts
