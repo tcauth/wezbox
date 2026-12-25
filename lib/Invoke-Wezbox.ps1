@@ -113,6 +113,7 @@ if ($Mode -eq 'Connect') {
         $bootstrap = Start-WezboxKettlebridgeBootstrap $root
         $Name = $bootstrap.selection.target
         $Broker = $bootstrap.selection.origin
+        Write-WezboxPairingLog $bootstrap "resolving profile=$Name"
         # Never silently change a saved profile to a different instance with the same target name.
         $existing = Join-Path $root "profiles/$Name/kettlebridge/profile.json"
         foreach ($path in @($root, (Join-Path $root 'profiles'), (Join-Path $root "profiles/$Name"),
@@ -133,6 +134,7 @@ if ($Mode -eq 'Connect') {
             $modeProfile = Get-WezboxKettlebridgeProfile $root $Name $Broker
             $profile = $modeProfile.profile
             $ProfilePath = $modeProfile.path
+            if ($bootstrap) { Write-WezboxPairingLog $bootstrap "profile-ready name=$Name broker=$($profile.broker)" }
         }
     }
     else { $ProfilePath = "$root\profiles\$Name\profile.json" }
@@ -417,4 +419,15 @@ finally {
     $mutex.Dispose()
 }
 }
-finally { if ($bootstrap -and $bootstrap.page) { $bootstrap.page.Dispose() } }
+catch {
+    # A pairing that fails after the phone chose its target must not leave the phone waiting.
+    if ($bootstrap) {
+        try { Close-WezboxKettlebridgeBootstrap $bootstrap (Get-WezboxPairingFailureCode $_.Exception.Message) $_.Exception.Message }
+        catch { }
+    }
+    throw
+}
+finally {
+    if ($bootstrap -and $bootstrap.page) { $bootstrap.page.Dispose() }
+    if ($bootstrap -and $bootstrap.lan) { $bootstrap.lan.Dispose() }
+}

@@ -15,9 +15,11 @@ run **`wezbox --kettlebridge`**. Choose an already paired instance in Teacup,
 scan the laptop QR, select its registered target, compare the code and approve.
 No per-instance broker URL or target needs to be entered on the laptop.
 
-The relay must be deployed behind HTTPS and configured once through
-`WEZBOX_PAIRING_RELAY` or `pairing-relay.json`; **no public relay is deployed or
-assumed by this code**. Existing `wezbox <target> --kettlebridge --broker <origin>`
+Without a relay, the laptop pairs with the phone directly over the local network,
+using a certificate pinned by the QR. A relay, if used instead, must be deployed
+behind HTTPS and configured once through `WEZBOX_PAIRING_RELAY` or
+`pairing-relay.json`; **no public relay is deployed or assumed by this code**.
+Existing `wezbox <target> --kettlebridge --broker <origin>`
 and saved named connections remain supported. See the [bootstrap contract,
 setup and limitations](docs/kettlebridge-qr-bootstrap.md).
 

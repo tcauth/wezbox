@@ -3,6 +3,33 @@ $ErrorActionPreference = 'Stop'
 Import-Module "$PSScriptRoot/Wezbox.psm1" -DisableNameChecking
 if (-not ('WezboxKettlebridge' -as [type])) { Add-Type -Path "$PSScriptRoot/KettlebridgeLocal.cs" }
 
+function Find-WezboxKettlebridgeTools {
+    # Profile identity is the target name, not the broker: a phone-selected
+    # target with no local profile yet (e.g. Friday, while Jarvis already
+    # exists on the same broker) must still be created. Laptop tools are
+    # installation-wide, so reuse them from any existing laptop profile
+    # instead of requiring a same-name legacy profile.
+    param([string]$Root, [string]$ExcludeName)
+    $profiles = Join-Path $Root 'profiles'
+    if (-not (Test-Path -LiteralPath $profiles)) { return $null }
+    foreach ($connection in @(Get-ChildItem -LiteralPath $profiles -Directory | Sort-Object Name)) {
+        if ($connection.Name -ceq $ExcludeName) { continue }
+        foreach ($candidate in @((Join-Path $connection.FullName 'kettlebridge/profile.json'),
+                (Join-Path $connection.FullName 'profile.json'))) {
+            if (-not (Test-Path -LiteralPath $candidate)) { continue }
+            foreach ($path in @($connection.FullName, (Split-Path $candidate -Parent), $candidate)) {
+                Assert-WezboxNotLink $path
+            }
+            $existing = Get-Content -LiteralPath $candidate -Raw | ConvertFrom-Json
+            if ($existing.role -cne 'laptop') { continue }
+            $tools = @{ directory = $existing.weztermDirectory; devtunnel = $existing.devtunnel; pwsh = $existing.pwsh }
+            if (@($tools.Values | Where-Object { $_ -isnot [string] -or -not $_ }).Count) { continue }
+            return $tools
+        }
+    }
+    return $null
+}
+
 function Get-WezboxKettlebridgeProfile {
     param([string]$Root, [string]$Name, [string]$Broker, $Tools)
     Assert-WezboxName $Name
@@ -37,7 +64,17 @@ function Get-WezboxKettlebridgeProfile {
                 if ($legacy.role -ne 'laptop') { throw 'Kettlebridge client mode requires laptop tools.' }
                 $Tools = @{ directory = $legacy.weztermDirectory; devtunnel = $legacy.devtunnel; pwsh = $legacy.pwsh }
             }
-            else { throw 'Install prerequisites first with setup-laptop.ps1 -Kettlebridge -Name <name>.' }
+            else {
+                # New target name on an already-installed laptop: create the
+                # profile itself, reusing installation-wide tools from an
+                # existing profile, and persist them for future profiles.
+                $Tools = Find-WezboxKettlebridgeTools $Root $Name
+                if (-not $Tools) { throw 'Install prerequisites first with setup-laptop.ps1 -Kettlebridge -Name <name>.' }
+                Save-WezboxJson $toolsPath @{
+                    schema = 1; role = 'laptop'; weztermDirectory = $Tools.directory
+                    devtunnel = $Tools.devtunnel; pwsh = $Tools.pwsh
+                }
+            }
         }
         $version = (Get-Content "$Root/dependencies.json" -Raw | ConvertFrom-Json).wezterm.version
         $profile = [pscustomobject]@{
@@ -137,6 +174,7 @@ function Get-WezboxKettlebridgeCredential {
     $receipt = $null
     $page = $null
     $acknowledged = $false
+    $failure = $null
     $stage = 'grant-validation'
     try {
         if ($Session.grant -and [WezboxKettlebridge]::Deadline($Session.grant.expiresAt) -gt (& $Session.now).AddSeconds(5)) {
@@ -256,12 +294,18 @@ function Get-WezboxKettlebridgeCredential {
     }
     catch {
         # Never render an exception that could contain decrypted grant material.
-        throw "Kettlebridge approval failed or expired (stage=$stage; code=$(Get-WezboxKettlebridgeSafeCategory $_)). No owner login or account switch was attempted."
+        $failure = "Kettlebridge approval failed or expired (stage=$stage; code=$(Get-WezboxKettlebridgeSafeCategory $_)). No owner login or account switch was attempted."
+        throw $failure
     }
     finally {
         if ($page) { $page.Dispose() }
         if ($bootstrap) {
-            $bootstrap.page.Dispose()
+            Import-Module "$PSScriptRoot/KettlebridgeBootstrap.psm1" -DisableNameChecking
+            if ($failure) { Close-WezboxKettlebridgeBootstrap $bootstrap (Get-WezboxPairingFailureCode $failure) $failure }
+            else {
+                Write-WezboxPairingLog $bootstrap 'approved'
+                Close-WezboxKettlebridgeBootstrap $bootstrap
+            }
             $Session.bootstrap = $null
         }
         if ($receipt -and -not $acknowledged) {
