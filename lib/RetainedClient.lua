@@ -77,14 +77,16 @@ return function(config, wezterm, options)
     if not tab then return prefix end
     local title = tab.tab_title
     if not title or title == '' then title = tab.active_pane and tab.active_pane.title or '' end
-    if title == '' then return prefix end
+    if title == '' or title == options.name then return prefix end
     return prefix .. ' — ' .. title
   end)
   wezterm.on('gui-startup', function()
     local tab, pane, window = wezterm.mux.spawn_window {
       domain = { DomainName = 'local' }, args = options.status_command,
     }
-    tab:set_title('Connection')
+    -- The local status tab carries the profile name so integrated tab bars
+    -- identify the window without relying on its hidden native title.
+    tab:set_title(options.name)
     local value = state()
     value.window, value.anchor = window:window_id(), pane:pane_id()
     save(value)

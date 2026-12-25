@@ -180,15 +180,15 @@ f = assert(io.open(count_file, 'wb')); f:write(tostring(count + 1)); f:close()
         } | Out-Null
         Assert ($gui.MainWindowTitle -ceq $Expected) "Native window title is $Expected"
     }
-    $connectionPane = @($before | Where-Object { $_.tab_title -eq 'Connection' })[0]
+    $connectionPane = @($before | Where-Object { $_.tab_title -eq 'Work' })[0]
     Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', $config,
         'cli', '--no-auto-start', 'activate-pane', '--pane-id', "$($connectionPane.pane_id)") | Out-Null
-    Assert-WindowTitle 'WezBox [Work] — Connection'
+    Assert-WindowTitle 'WezBox [Work]'
     $presenceTime = (Get-Item "$directory\presence.json").LastWriteTimeUtc
     Start-Sleep -Seconds 3
     Assert ((Get-Item "$directory\presence.json").LastWriteTimeUtc -eq $presenceTime) 'Window identity has no periodic presence writes'
     Assert (-not $connector.HasExited) 'Event-driven connector remains live while idle'
-    $remote = @($before | Where-Object { $_.tab_title -ne 'Connection' })[0]
+    $remote = @($before | Where-Object { $_.tab_title -ne 'Work' })[0]
     Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', $config,
         'cli', '--no-auto-start', 'set-tab-title', '--tab-id', "$($remote.tab_id)", 'Remote work') | Out-Null
     Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', $config,
@@ -277,8 +277,8 @@ public static class WezboxReconnectCapture {
     Start-Sleep -Seconds 65
     $gui.Refresh()
     Assert (-not $gui.HasExited -and $gui.MainWindowHandle -eq $window) 'Same window survives beyond the mux client timeout'
-    Assert (@(Get-Panes | Where-Object { $_.tab_title -eq 'Connection' }).Count -eq 1) 'Inactive window retains its local status tab'
-    Assert-WindowTitle 'WezBox [Work] — Connection'
+    Assert (@(Get-Panes | Where-Object { $_.tab_title -eq 'Work' }).Count -eq 1) 'Inactive window retains its local status tab'
+    Assert-WindowTitle 'WezBox [Work]'
     Assert ((Get-WezboxForwardedPort (Read-WezboxSharedText "$directory\connect.stdout.log") 9879) -eq $tunnelPort) 'Inactive window does not restart its tunnel'
     Assert (-not $connector.HasExited) 'Connector survives tunnel process termination'
     Assert (-not (Test-Path "$directory\reconnect.json") -and
@@ -299,7 +299,7 @@ public static class WezboxReconnectCapture {
     Assert ($after[0].window_id -eq $before[0].window_id) 'Recovery preserves the local mux window'
     # Local pane IDs change during attachment; verify the settled transcript.
     $content = Wait-Condition {
-        $remote = @((Get-Panes) | Where-Object { $_.tab_title -ne 'Connection' })[0]
+        $remote = @((Get-Panes) | Where-Object { $_.tab_title -ne 'Work' })[0]
         $value = Invoke-WezboxNative "$WeztermDirectory\wezterm.exe" @('--config-file', $config,
             'cli', '--no-auto-start', 'get-text', '--pane-id', "$($remote.pane_id)")
         if ($value.Contains($marker)) { return $value }
