@@ -68,6 +68,22 @@ the same Wi-Fi, or a shared private network such as Tailscale.
   Request publication happens in process.
 - Client isolation (common on guest and corporate Wi-Fi) blocks local pairing;
   use the explicit `wezbox <target> --kettlebridge` or a relay there.
+- **Failure reporting.** If the desktop fails after the phone's selection and
+  before it publishes the broker request (for example a same-name target on
+  another broker, missing laptop tools, or a broker that refuses the request),
+  the projection becomes `{version:1,id,state:"failed",expiresAt,error[,selection]}`
+  and the desktop waits up to 10 seconds for the phone's next poll before it
+  stops listening. `error` is a short code, never exception text:
+  `target-conflict`, `setup-required`, `already-connected`,
+  `broker-unreachable`, `broker-refused` or `laptop-error`. Phones must show
+  unknown codes generically. Once the request is published the phone follows
+  the broker, so later failures are not reported here.
+- **Diagnostics.** Each pairing appends to `logs/pairing.log` in the Wezbox
+  installation (rotated at 1 MiB): the listener address, each phone connection
+  and response status (polls only when the state changes), the chosen broker
+  origin and target, why a selection was rejected, the comparison code, the
+  failure code and whether the phone received it. It never records the pairing
+  id, capabilities, headers, cookies or credentials.
 
 For subsequent connections, the existing explicit command remains available:
 `wezbox <target> --kettlebridge`. Bare `wezbox --kettlebridge` intentionally
