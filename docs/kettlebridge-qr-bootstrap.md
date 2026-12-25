@@ -73,7 +73,10 @@ For subsequent connections, the existing explicit command remains available:
 `wezbox <target> --kettlebridge`. Bare `wezbox --kettlebridge` intentionally
 starts fresh phone selection, rather than silently choosing a remembered host.
 A same-name target on another broker is rejected without overwriting the saved
-profile. `wezbox setup --kettlebridge` is not introduced as a second command in
+profile. Profile identity is the target name, not the broker: a selected
+target with no local profile yet is created as a new profile even when another
+profile already uses the same broker, reusing the installation-wide laptop
+tools from an existing profile. `wezbox setup --kettlebridge` is not introduced as a second command in
 this change; `setup-laptop.ps1` remains the prerequisite installer.
 
 ## Cross-repository wire contract (version 1)
