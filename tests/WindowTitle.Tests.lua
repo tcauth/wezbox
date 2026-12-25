@@ -16,8 +16,8 @@ return function(client_module)
       prefix .. ' — PowerShell', 'Default tab uses active pane title')
     assert(format({ active_pane = { title = 'Build output' } }) == prefix .. ' — Build output',
       'Pane title is used when tab title is missing')
-    assert(format({ tab_title = 'Connection', active_pane = { title = 'pwsh.exe' } }) ==
-      prefix .. ' — Connection', 'Connection tab keeps profile name')
+    assert(format({ tab_title = name, active_pane = { title = 'pwsh.exe' } }) == prefix,
+      'Connection tab named after the profile does not repeat it')
     assert(format({ tab_title = 'Tests', active_pane = { title = 'pwsh.exe' } }) ==
       prefix .. ' — Tests', 'Explicit tab title takes precedence over pane title')
   end
