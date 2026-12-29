@@ -531,8 +531,15 @@ public static class WezboxPipeBridge
         int c;
         while ((c = Console.Read()) >= 0)
         {
-            if (c == '\r') continue;
-            if (c == '\n') return oversized ? "{}" : line.ToString();
+            // Lua ends each frame with CR (the Enter key). A Windows console in
+            // line mode returns CRLF, but .NET on macOS/Linux reads the PTY with
+            // -icanon -icrnl and delivers the bare CR: never wait for an LF.
+            if (c == '\r' || c == '\n')
+            {
+                if (oversized) return "{}";
+                if (line.Length == 0) continue;
+                return line.ToString();
+            }
             if (line.Length < 4096) line.Append((char)c); else oversized = true;
         }
         return null;

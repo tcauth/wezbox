@@ -40,6 +40,7 @@ jobs:
         run: |
           ./tests/Platform.Tests.ps1
           ./tests/Peer.Tests.ps1
+          ./tests/BridgeFraming.Tests.ps1
           ./tests/NativeIdentity.Tests.ps1
           ./tests/MacProcess.Tests.ps1 -CompilationOnly
       - name: Test Kettlebridge OS contracts
@@ -61,6 +62,7 @@ jobs:
         run: |
           ./tests/Platform.Tests.ps1
           ./tests/Peer.Tests.ps1
+          ./tests/BridgeFraming.Tests.ps1
           ./tests/NativeIdentity.Tests.ps1
           ./tests/MacProcess.Tests.ps1
       - name: Test Kettlebridge OS contracts
